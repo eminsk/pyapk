@@ -68,3 +68,22 @@ def test_crash_reporter_dedup_and_size_rotation(tmp_path):
     text = log_path.read_text(encoding="utf-8")
     assert text.count("Traceback: identical frame") == 3
     assert "Suppressing further identical repeated tracebacks" in text
+
+
+def test_device_info_uses_active_session_and_emergency_ui_is_ascii_safe() -> None:
+    from pureapk import telemetry as _tm
+
+    CrashReporter._instance = CrashReporter(app_name="sesscheck", auto_hook_kivy=False)
+    CrashReporter._instance._session = "20261201-999999"
+    try:
+        info = get_device_info()
+        assert info["session"] == "20261201-999999"
+    finally:
+        CrashReporter._instance = None
+
+    import inspect
+    src = inspect.getsource(make_kivy_emergency_screen)
+    assert "⚠️" not in src
+    assert "📋" not in src
+    assert "✓" not in src
+    assert "use_handles=False" in src

@@ -375,13 +375,12 @@ def cmd_prepare_runtime(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_pack_kivy(args: argparse.Namespace) -> int:
-    from pureapk.frameworks import KivyAppHelper
+def _pack_mobile_framework_cli(args: argparse.Namespace, helper_cls: type, framework_label: str) -> int:
     raw_perms = getattr(args, "permissions", None)
     perms = [p.strip() for p in raw_perms.split(",") if p.strip()] if raw_perms else None
     raw_pkgs = getattr(args, "packages", None)
     pkgs = [p.strip() for p in raw_pkgs.split(",") if p.strip()] if raw_pkgs else None
-    KivyAppHelper.pack_app(
+    helper_cls.pack_app(
         args.source_dir,
         args.output,
         package_name=getattr(args, "package", None),
@@ -402,27 +401,18 @@ def cmd_pack_kivy(args: argparse.Namespace) -> int:
         packages=pkgs,
         seed_android_shim=getattr(args, "seed_android_shim", False),
     )
-    print(f"Successfully packaged Kivy APK ({'release' if getattr(args, 'release', False) else 'debug'}): {args.output}")
+    print(f"Successfully packaged {framework_label} APK ({'release' if getattr(args, 'release', False) else 'debug'}): {args.output}")
     return 0
+
+
+def cmd_pack_kivy(args: argparse.Namespace) -> int:
+    from pureapk.frameworks import KivyAppHelper
+    return _pack_mobile_framework_cli(args, KivyAppHelper, "Kivy")
 
 
 def cmd_pack_pygame(args: argparse.Namespace) -> int:
     from pureapk.frameworks import PygameAppHelper
-    PygameAppHelper.pack_app(
-        args.source_dir,
-        args.output,
-        package_name=getattr(args, "package", None),
-        app_title=args.title,
-        release=getattr(args, "release", False),
-        channel=getattr(args, "channel", None),
-        keystore=getattr(args, "keystore", None),
-        password=getattr(args, "password", ""),
-        alias=getattr(args, "alias", None),
-        runtime_apk=getattr(args, "runtime_apk", None),
-        skeleton=getattr(args, "skeleton", False),
-    )
-    print(f"Successfully packaged Pygame APK ({'release' if getattr(args, 'release', False) else 'debug'}): {args.output}")
-    return 0
+    return _pack_mobile_framework_cli(args, PygameAppHelper, "Pygame")
 
 
 def cmd_init_flet(args: argparse.Namespace) -> int:
@@ -973,41 +963,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep_rt.add_argument("--from-apk", required=True, help="Path to base runtime APK (e.g. WeatherTest.apk) or extracted runtime directory")
     p_prep_rt.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    def _add_mobile_pack_options(parser: argparse.ArgumentParser, fw_label: str, default_title: str) -> None:
+        parser.add_argument("source_dir", help=f"{fw_label} project folder")
+        parser.add_argument("-o", "--output", required=True, help="Output APK filename")
+        parser.add_argument("-p", "--package", help="Android package name (e.g. com.example.app)")
+        parser.add_argument("--title", default=default_title, help="App title")
+        parser.add_argument("--release", action="store_true", help="Build release-ready APK (strip debuggable flags)")
+        parser.add_argument("--channel", help="Distribution store channel tag (e.g. huawei, xiaomi, oppo, vivo, tencent, rustore)")
+        parser.add_argument("--keystore", help="Path to release keystore or signing profile")
+        parser.add_argument("--password", default="", help="Keystore password")
+        parser.add_argument("--alias", help="Key alias in keystore")
+        parser.add_argument("--runtime-apk", help=f"Path to base p4a/{fw_label} runtime APK or directory to bundle lib/*.so and classes*.dex")
+        parser.add_argument("--skeleton", action="store_true", help=f"Build lightweight skeleton APK without bundling native Python/{fw_label} runtime")
+        parser.add_argument("--version-code", type=int, help="Android versionCode override")
+        parser.add_argument("--version-name", help="Android versionName override")
+        parser.add_argument("--permissions", help="Comma-separated Android permissions (e.g. READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE)")
+        parser.add_argument("--legacy-storage", action="store_true", help="Enable android:requestLegacyExternalStorage=true for Android 10 (API 29)")
+        parser.add_argument("--min-sdk", type=int, help="Android minSdkVersion override")
+        parser.add_argument("--target-sdk", type=int, help="Android targetSdkVersion override")
+        parser.add_argument("--packages", help="Comma-separated pure-Python packages from environment to bundle into _applibs")
+        parser.add_argument("--seed-android-shim", action="store_true", help="Bundle pure-Python android/android.permissions shim when absent")
+
     # pack-kivy
     p_pack_kivy = subparsers.add_parser("pack-kivy", help="Pack a Kivy project directory into an APK")
-    p_pack_kivy.add_argument("source_dir", help="Kivy project folder")
-    p_pack_kivy.add_argument("-o", "--output", required=True, help="Output APK filename")
-    p_pack_kivy.add_argument("-p", "--package", help="Android package name (e.g. com.example.app)")
-    p_pack_kivy.add_argument("--title", default="Kivy App", help="App title")
-    p_pack_kivy.add_argument("--release", action="store_true", help="Build release-ready APK (strip debuggable flags)")
-    p_pack_kivy.add_argument("--channel", help="Distribution store channel tag (e.g. huawei, xiaomi, oppo, vivo, tencent, rustore)")
-    p_pack_kivy.add_argument("--keystore", help="Path to release keystore or signing profile")
-    p_pack_kivy.add_argument("--password", default="", help="Keystore password")
-    p_pack_kivy.add_argument("--alias", help="Key alias in keystore")
-    p_pack_kivy.add_argument("--runtime-apk", help="Path to base p4a/Kivy runtime APK or directory to bundle lib/*.so and classes*.dex")
-    p_pack_kivy.add_argument("--skeleton", action="store_true", help="Build lightweight skeleton APK without bundling native Python/Kivy runtime")
-    p_pack_kivy.add_argument("--version-code", type=int, help="Android versionCode override")
-    p_pack_kivy.add_argument("--version-name", help="Android versionName override")
-    p_pack_kivy.add_argument("--permissions", help="Comma-separated Android permissions (e.g. READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE)")
-    p_pack_kivy.add_argument("--legacy-storage", action="store_true", help="Enable android:requestLegacyExternalStorage=true for Android 10 (API 29)")
-    p_pack_kivy.add_argument("--min-sdk", type=int, help="Android minSdkVersion override")
-    p_pack_kivy.add_argument("--target-sdk", type=int, help="Android targetSdkVersion override")
-    p_pack_kivy.add_argument("--packages", help="Comma-separated pure-Python packages from environment to bundle into _applibs")
-    p_pack_kivy.add_argument("--seed-android-shim", action="store_true", help="Bundle pure-Python android/android.permissions shim when absent")
+    _add_mobile_pack_options(p_pack_kivy, "Kivy", "Kivy App")
 
     # pack-pygame
     p_pack_pygame = subparsers.add_parser("pack-pygame", help="Pack a Pygame project directory into an APK")
-    p_pack_pygame.add_argument("source_dir", help="Pygame project folder")
-    p_pack_pygame.add_argument("-o", "--output", required=True, help="Output APK filename")
-    p_pack_pygame.add_argument("-p", "--package", help="Android package name (e.g. com.example.app)")
-    p_pack_pygame.add_argument("--title", default="Pygame App", help="App title")
-    p_pack_pygame.add_argument("--release", action="store_true", help="Build release-ready APK (strip debuggable flags)")
-    p_pack_pygame.add_argument("--channel", help="Distribution store channel tag (e.g. huawei, xiaomi, oppo, vivo, tencent, rustore)")
-    p_pack_pygame.add_argument("--keystore", help="Path to release keystore or signing profile")
-    p_pack_pygame.add_argument("--password", default="", help="Keystore password")
-    p_pack_pygame.add_argument("--alias", help="Key alias in keystore")
-    p_pack_pygame.add_argument("--runtime-apk", help="Path to base p4a/Pygame runtime APK or directory to bundle lib/*.so and classes*.dex")
-    p_pack_pygame.add_argument("--skeleton", action="store_true", help="Build lightweight skeleton APK without bundling native Python/Pygame runtime")
+    _add_mobile_pack_options(p_pack_pygame, "Pygame", "Pygame App")
 
     # init-flet
     p_init_flet = subparsers.add_parser("init-flet", help="Scaffold a Flet (Flutter/Python) mobile project")

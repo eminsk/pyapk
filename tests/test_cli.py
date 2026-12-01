@@ -145,3 +145,48 @@ def test_cli_install_deps_validation(tmp_path: Path) -> None:
     empty_dir = tmp_path / "empty_proj"
     # Fails gracefully if no packages provided
     assert main(["install-deps", str(empty_dir)]) == 1
+
+
+def test_cli_pack_pygame_parity_flags(tmp_path: Path) -> None:
+    from pureapk.apk import APK
+    from pureapk.frameworks import PygameAppHelper
+
+    p_dir = tmp_path / "pg_cli_proj"
+    PygameAppHelper.init_project(p_dir, title="Shooter")
+    out_apk = tmp_path / "shooter.apk"
+
+    rc = main(
+        [
+            "pack-pygame",
+            str(p_dir),
+            "-o",
+            str(out_apk),
+            "-p",
+            "org.example.shooter",
+            "--title",
+            "Shooter",
+            "--version-code",
+            "4",
+            "--version-name",
+            "1.4.0",
+            "--permissions",
+            "INTERNET,VIBRATE,CAMERA",
+            "--legacy-storage",
+            "--min-sdk",
+            "23",
+            "--target-sdk",
+            "33",
+            "--seed-android-shim",
+            "--release",
+        ]
+    )
+    assert rc == 0
+    assert out_apk.exists()
+    with APK(out_apk) as apk:
+        assert apk.package_name == "org.example.shooter"
+        assert apk.version_code == 4
+        assert apk.version_name == "1.4.0"
+        assert "android.permission.CAMERA" in apk.permissions
+        uses_sdk = next(c for c in apk.manifest._root.children if c.tag == "uses-sdk")
+        assert uses_sdk.attributes["minSdkVersion"].value == 23
+        assert uses_sdk.attributes["targetSdkVersion"].value == 33

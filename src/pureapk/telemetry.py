@@ -37,8 +37,8 @@ except Exception:
 
 def get_device_info() -> Dict[str, Any]:
     """Collects runtime device and environment metadata."""
-    active_inst = getattr(CrashReporter, "_active_instance", None)
-    sess_id = getattr(active_inst, "session_id", time.strftime("%Y%m%d_%H%M%S"))
+    active_inst = getattr(CrashReporter, "_instance", None)
+    sess_id = getattr(active_inst, "_session", time.strftime("%Y%m%d_%H%M%S"))
     info: Dict[str, Any] = {
         "platform": sys.platform,
         "python": platform.python_version(),
@@ -361,7 +361,7 @@ def make_kivy_emergency_screen(err_text: str, app_title: str = "Application") ->
 
         layout = BoxLayout(orientation="vertical", padding=dp(16), spacing=dp(10))
         lbl_head = Label(
-            text=f"⚠️ {app_title}: Ошибка запуска",
+            text=f"[!] {app_title}: Ошибка запуска",
             font_size="15sp",
             bold=True,
             color=[1.0, 0.35, 0.35, 1],
@@ -373,6 +373,8 @@ def make_kivy_emergency_screen(err_text: str, app_title: str = "Application") ->
         txt = TextInput(
             text=err_text,
             readonly=True,
+            use_handles=False,
+            use_bubble=False,
             font_size="11sp",
             foreground_color=[1, 0.9, 0.9, 1],
             background_color=[0.08, 0.05, 0.05, 1],
@@ -381,7 +383,7 @@ def make_kivy_emergency_screen(err_text: str, app_title: str = "Application") ->
         layout.add_widget(txt)
 
         btn_copy = Button(
-            text="📋 Скопировать лог ошибки",
+            text="Скопировать лог ошибки",
             font_size="13sp",
             bold=True,
             size_hint_y=None,
@@ -394,7 +396,7 @@ def make_kivy_emergency_screen(err_text: str, app_title: str = "Application") ->
         def _do_copy(*_):
             try:
                 Clipboard.copy(err_text)
-                btn_copy.text = "✓ Скопировано в буфер обмена!"
+                btn_copy.text = "[OK] Скопировано в буфер обмена!"
             except Exception as e:
                 btn_copy.text = f"Ошибка: {e}"
 

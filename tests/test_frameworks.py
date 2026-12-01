@@ -421,3 +421,247 @@ def test_pack_kivy_embeds_exceptiongroup_and_main_bootstrap_no_stale_pyc(
             packed_main = tf.extractfile("main.py").read().decode("utf-8")  # type: ignore[union-attr]
             compile(packed_main, "main.py", "exec")
             assert packed_main.index("from __future__ import annotations") < packed_main.index("import sitecustomize")
+
+
+def test_android_shim_runnable_strong_ref_permissions_and_system_bars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import importlib
+    import sys
+    import types
+
+    applibs = tmp_path / "_applibs"
+    assert KivyAppHelper.ensure_android_shim(applibs) is True
+
+    # Mock minimal jnius + Android activity/window objects
+    queued_runners: list[object] = []
+    registered_perm_cbs: list[object] = []
+    window_calls: list[tuple[str, int]] = []
+
+    class FakeDecor:
+        def getSystemUiVisibility(self) -> int:
+            return 0x2010
+
+        def setSystemUiVisibility(self, vis: int) -> None:
+            window_calls.append(("vis", vis))
+
+    class FakeWindow:
+        def clearFlags(self, flags: int) -> None:
+            assert -0x80000000 <= flags <= 0x7FFFFFFF
+            window_calls.append(("clearFlags", flags))
+
+        def addFlags(self, flags: int) -> None:
+            assert -0x80000000 <= flags <= 0x7FFFFFFF
+            window_calls.append(("addFlags", flags))
+
+        def setStatusBarColor(self, col: int) -> None:
+            assert -0x80000000 <= col <= 0x7FFFFFFF
+            window_calls.append(("statusBar", col))
+
+        def setNavigationBarColor(self, col: int) -> None:
+            assert -0x80000000 <= col <= 0x7FFFFFFF
+            window_calls.append(("navBar", col))
+
+        def getDecorView(self) -> FakeDecor:
+            return FakeDecor()
+
+    class FakeActivity:
+        def __init__(self) -> None:
+            self.win = FakeWindow()
+            self.fail_ui = False
+
+        def runOnUiThread(self, runner: object) -> None:
+            if self.fail_ui:
+                raise RuntimeError("UI thread busy")
+            queued_runners.append(runner)
+
+        def getWindow(self) -> FakeWindow:
+            return self.win
+
+        def checkSelfPermission(self, _perm: str) -> int:
+            return -1  # PERMISSION_DENIED
+
+        def addPermissionsCallback(self, cb: object) -> None:
+            registered_perm_cbs.append(cb)
+
+        def requestPermissions(self, _perms: list[str], _code: int) -> None:
+            pass
+
+    act = FakeActivity()
+    fake_py_act = types.SimpleNamespace(mActivity=act)
+    fake_pm = types.SimpleNamespace(PERMISSION_GRANTED=0)
+    fake_ver = types.SimpleNamespace(SDK_INT=29)
+
+    fake_jnius = types.ModuleType("jnius")
+
+    class FakePythonJavaClass:
+        pass
+
+    fake_jnius.PythonJavaClass = FakePythonJavaClass  # type: ignore[attr-defined]
+    fake_jnius.java_method = lambda _sig: (lambda fn: fn)  # type: ignore[attr-defined]
+
+    def fake_autoclass(name: str):
+        if name == "org.kivy.android.PythonActivity":
+            return fake_py_act
+        if name == "android.content.pm.PackageManager":
+            return fake_pm
+        if name == "android.os.Build$VERSION":
+            return fake_ver
+        return object
+
+    fake_jnius.autoclass = fake_autoclass  # type: ignore[attr-defined]
+
+    for mod_name in list(sys.modules):
+        if mod_name == "android" or mod_name.startswith("android."):
+            sys.modules.pop(mod_name, None)
+
+    monkeypatch.setitem(sys.modules, "jnius", fake_jnius)
+    monkeypatch.syspath_prepend(str(applibs))
+    importlib.invalidate_caches()
+
+    android_mod = importlib.import_module("android")
+    runnable_mod = importlib.import_module("android.runnable")
+    perms_mod = importlib.import_module("android.permissions")
+
+    # 1. Strong ref retained across GC until run() finishes (both success & failure)
+    results: list[str] = []
+
+    @runnable_mod.run_on_ui_thread
+    def _ok_task(tag: str) -> None:
+        results.append(tag)
+
+    _ok_task("ran")
+    assert len(runnable_mod._ACTIVE_RUNNABLES) == 1
+    gc.collect()
+    assert len(runnable_mod._ACTIVE_RUNNABLES) == 1
+    queued_runners.pop().run()  # type: ignore[attr-defined]
+    assert results == ["ran"]
+    assert len(runnable_mod._ACTIVE_RUNNABLES) == 0
+
+    act.fail_ui = True
+    with pytest.raises(RuntimeError, match="UI thread busy"):
+        _ok_task("err")
+    assert len(runnable_mod._ACTIVE_RUNNABLES) == 0
+    act.fail_ui = False
+
+    # 2. Signed jint & system bars styling
+    assert android_mod.to_jint(0x80000000) == -2147483648
+    assert android_mod.to_jint(0xFF0A0D14) == -16118508
+    android_mod.set_system_bars_color(0xFF0A0D14)
+    assert len(queued_runners) == 1
+    queued_runners.pop().run()  # type: ignore[attr-defined]
+    assert ("addFlags", -2147483648) in window_calls
+    assert ("statusBar", -16118508) in window_calls
+    assert ("vis", 0) in window_calls
+
+    # 3. Permissions callback retained until onRequestPermissionsResult and discarded after
+    perm_res: list[tuple[list[str], list[bool]]] = []
+    perms_mod.request_permissions(["android.permission.CAMERA"], lambda p, g: perm_res.append((p, g)))
+    assert len(perms_mod._ACTIVE_CALLBACKS) == 1
+    gc.collect()
+    registered_perm_cbs.pop().onRequestPermissionsResult(1001, ["android.permission.CAMERA"], [0])  # type: ignore[attr-defined]
+    assert perm_res == [(["android.permission.CAMERA"], [True])]
+    assert len(perms_mod._ACTIVE_CALLBACKS) == 0
+
+
+def test_bundle_packages_ignores_orphan_dir_without_init(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+
+    fake_site = tmp_path / "site_packages"
+    orphan_dir = fake_site / "mypkg"
+    orphan_dir.mkdir(parents=True)
+    # Stale partial file without __init__.py (must not shadow real install on sys.path)
+    (orphan_dir / "telemetry.py").write_text("OLD = True\n", encoding="utf-8")
+
+    real_root = tmp_path / "editable_src"
+    real_pkg = real_root / "mypkg"
+    real_pkg.mkdir(parents=True)
+    (real_pkg / "__init__.py").write_text("VERSION = '1.15.0'\n", encoding="utf-8")
+    (real_pkg / "apk.py").write_text("class APK: pass\n", encoding="utf-8")
+
+    monkeypatch.syspath_prepend(str(real_root))
+    importlib.invalidate_caches()
+
+    applibs = tmp_path / "applibs"
+    res = KivyAppHelper.bundle_packages(applibs, ["mypkg"], site_packages=fake_site)
+    assert "mypkg" in res["bundled"]
+    assert (applibs / "mypkg" / "__init__.py").is_file()
+    assert (applibs / "mypkg" / "apk.py").is_file()
+
+
+def test_generate_sitecustomize_user_script_gets_full_patches() -> None:
+    from pureapk.frameworks import _generate_sitecustomize_script
+
+    out = _generate_sitecustomize_script(b"USER_FLAG = 123\n").decode("utf-8")
+    compile(out, "sitecustomize.py", "exec")
+    assert "_pureapk_patch_pyjnius" in out
+    assert "PythonJavaClass" in out
+    assert "__javacontext__" in out
+    assert "_pureapk_patch_kivy_compat" in out
+    assert "_pureapk_install_exceptiongroup_shim" in out
+    assert "USER_FLAG = 123" in out
+
+
+def test_pack_pygame_full_parity_and_binary_manifest(tmp_path: Path) -> None:
+    import tarfile
+    from pureapk.manifest import AxmlEncoder
+
+    proj = tmp_path / "pg_parity"
+    PygameAppHelper.init_project(proj, title="Space Parity")
+
+    # Build a synthetic base Pygame runtime APK with binary AXML + libpygame.so
+    rt_apk = tmp_path / "pg_runtime.apk"
+    base_xml = PygameAppHelper.generate_manifest_xml("org.base.pg", "BasePG", version_code=1, version_name="1.0")
+    bin_axml = AxmlEncoder.encode(base_xml)
+    with zipfile.ZipFile(rt_apk, "w") as zf:
+        zf.writestr("AndroidManifest.xml", bin_axml)
+        zf.writestr("lib/arm64-v8a/libpygame.so", b"\x7fELF_PYGAME")
+        zf.writestr("lib/arm64-v8a/libpython3.10.so", b"\x7fELF_PY310")
+        zf.writestr("classes.dex", make_test_dex())
+
+    fake_site = tmp_path / "site_pkg"
+    (fake_site / "mypkg").mkdir(parents=True)
+    (fake_site / "mypkg" / "__init__.py").write_text("VALUE = 42\n", encoding="utf-8")
+
+    out_apk = tmp_path / "space_parity.apk"
+    PygameAppHelper.pack_app(
+        proj,
+        out_apk,
+        package_name="com.eminsk.spaceparity",
+        app_title="Space Parity",
+        runtime_apk=rt_apk,
+        version_code=9,
+        version_name="1.9.0",
+        permissions=["CAMERA", "VIBRATE"],
+        request_legacy_external_storage=True,
+        min_sdk=24,
+        target_sdk=33,
+        packages=["mypkg"],
+        seed_android_shim=True,
+        site_packages=fake_site,
+        release=True,
+    )
+    assert out_apk.exists()
+    with APK(out_apk) as apk:
+        assert apk.package_name == "com.eminsk.spaceparity"
+        assert apk.version_code == 9
+        assert apk.version_name == "1.9.0"
+        assert "android.permission.CAMERA" in apk.permissions
+        assert "android.permission.VIBRATE" in apk.permissions
+        assert "org.renpy.android.PythonSDLActivity" in apk.activities
+        uses_sdk = next(c for c in apk.manifest._root.children if c.tag == "uses-sdk")
+        assert uses_sdk.attributes["minSdkVersion"].value == 24
+        assert uses_sdk.attributes["targetSdkVersion"].value == 33
+        app_elem = next(c for c in apk.manifest._root.children if c.tag == "application")
+        assert app_elem.attributes["requestLegacyExternalStorage"].value == "true"
+
+        tar_bytes = apk.read("assets/private.tar")
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as tf:
+            names = set(tf.getnames())
+            assert "_applibs/mypkg/__init__.py" in names
+            assert "_applibs/android/runnable.py" in names
+            assert "_ACTIVE_RUNNABLES" in tf.extractfile("_applibs/android/runnable.py").read().decode("utf-8")  # type: ignore[union-attr]
+            assert "sitecustomize.py" in names

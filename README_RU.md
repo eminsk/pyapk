@@ -8,7 +8,7 @@
 [ 🇬🇧 English Documentation ](https://github.com/eminsk/pyapk#readme) | [ 🇷🇺 Документация на русском ](https://github.com/eminsk/pyapk/blob/main/README_RU.md)
 
 [![Версия релиза](https://img.shields.io/github/v/release/eminsk/pyapk?logo=github&label=Release&color=0969da)](https://github.com/eminsk/pyapk/releases)
-[![Версия PyPI](https://img.shields.io/pypi/v/pureapk?logo=pypi&logoColor=white&label=PyPI&color=0969da&v=1.14.0)](https://pypi.org/project/pureapk/)
+[![Версия PyPI](https://img.shields.io/pypi/v/pureapk?logo=pypi&logoColor=white&label=PyPI&color=0969da&v=1.15.0)](https://pypi.org/project/pureapk/)
 [![Версия Conda](https://img.shields.io/conda/vn/m_n_nik/pureapk?logo=anaconda&logoColor=white&label=Conda&color=44A833)](https://anaconda.org/m_n_nik/pureapk)
 [![Скачивания PyPI](https://img.shields.io/pypi/dm/pureapk.svg?style=flat&logo=pypi)](https://pypi.org/project/pureapk/)
 [![Debian / Ubuntu PPA](https://img.shields.io/badge/Debian%20%2F%20Ubuntu-APT%20PPA-E95420.svg?style=flat)](https://eminsk.github.io/ppa/)
@@ -86,7 +86,7 @@ uv add pureapk
 
 ### Установка готового универсального колеса прямо из GitHub Releases
 ```bash
-pip install https://github.com/eminsk/pyapk/releases/download/v1.12.0/pureapk-1.12.0-py3-none-any.whl
+pip install https://github.com/eminsk/pyapk/releases/download/v1.15.0/pureapk-1.15.0-py3-none-any.whl
 ```
 
 ### Установка в Ubuntu / Debian через официальный репозиторий APT (PPA)
@@ -98,7 +98,7 @@ curl -sS https://eminsk.github.io/ppa/setup.sh | sudo bash
 sudo apt install python3-pureapk
 
 # Либо установка готового пакета .deb напрямую
-sudo dpkg -i python3-pureapk_1.0.1-1_all.deb
+sudo dpkg -i python3-pureapk_1.15.0-1_all.deb
 ```
 
 ### Установка через Conda / Mamba / Pixi (Anaconda.org)
@@ -287,6 +287,22 @@ print(f"Извлечено {stats['extracted_so']} нативных библио
 - **Безопасные свойства экрана**: Динамически заменяет `MetricsBase.dpi`, `density` и `fontscale` на свойства `AliasProperty`, предотвращая `AttributeError: '_JavaClass__cls_storage'` при запросе плотности экрана.
 - **Метакласс PyJNIus Cython 3**: Автоматически пробрасывает `__cls_storage` в `_JavaClass__cls_storage` и `_Class__cls_storage`, обеспечивая корректную рефлексию JNI-классов.
 - **Защита закрытия заставки**: Перехватывает `EventLoopBase.remove_android_splash()`, исключая краш при переходе от сплеш-скрина к основному окну.
+
+### 12. Переопределение манифеста Kivy, упаковка зависимостей и совместимость с Python 3.10 (v1.15.0+)
+
+`pack-kivy` и `KivyAppHelper.pack_app()` поддерживают прямое бинарное патчение `AndroidManifest.xml` базового рантайма, упаковку pure-Python зависимостей и прослойки совместимости для мобильного Python 3.10 без Android SDK:
+
+```bash
+pureapk pack-kivy ./my_app -o MyApp.apk -p com.example.myapp --title "My App" \
+  --version-code 15 --version-name 1.5.0 \
+  --permissions READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,MANAGE_EXTERNAL_STORAGE \
+  --legacy-storage --min-sdk 24 --target-sdk 34 \
+  --packages pydantic,anyio --seed-android-shim --release
+```
+
+- **Бинарный патч AXML манифеста**: Переопределяет package name, заголовок приложения, `versionCode`, `versionName`, `minSdkVersion`, `targetSdkVersion`, `requestLegacyExternalStorage` и недостающие `<uses-permission>` прямо в скомпилированном `AndroidManifest.xml`.
+- **Автоупаковка зависимостей в `_applibs` (`--packages`)**: Копирует указанные pure-Python пакеты из окружения и автоматически подключает их при запуске.
+- **Совместимость с Android Python 3.10**: При необходимости внедряет pure-Python прослойку `android`/`android.permissions` (`--seed-android-shim`), а также шим `exceptiongroup` / `ExceptionGroup` / `BaseExceptionGroup` и защиту инициализации в `sitecustomize.py`.
 
 
 ---

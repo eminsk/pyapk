@@ -110,8 +110,8 @@ class CrashReporter:
             paths.append(f"/sdcard/Download/{self.app_name}_crash.log")
             paths.append(f"/storage/emulated/0/Download/{self.app_name}_crash.log")
         else:
-            paths.append(f"{self.app_name}_debug.log")
-            paths.append(f"{self.app_name}_last_crash.txt")
+            paths.append(os.path.abspath(f"{self.app_name}_debug.log"))
+            paths.append(os.path.abspath(f"{self.app_name}_last_crash.txt"))
 
         seen = set()
         cleaned = []
@@ -125,7 +125,9 @@ class CrashReporter:
                 seen.add(canon)
                 cleaned.append(p)
                 try:
-                    os.makedirs(os.path.dirname(p), exist_ok=True)
+                    log_dir = os.path.dirname(canon or p)
+                    if log_dir:
+                        os.makedirs(log_dir, exist_ok=True)
                 except Exception:
                     pass
         self.log_paths = cleaned

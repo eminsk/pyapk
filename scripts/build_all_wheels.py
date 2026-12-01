@@ -19,7 +19,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pyapk"
-version = "1.13.0"
+version = "1.15.0"
 description = "High-performance pure Python APK inspection and packaging toolkit."
 readme = "README.md"
 license = { text = "MIT" }

@@ -45,7 +45,26 @@ def test_crash_reporter_instance(tmp_path):
     assert "in test_telemetry" in crash_content
 
 
-def test_setup_crash_reporter():
+def test_setup_crash_reporter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.chdir(tmp_path)
+    CrashReporter._instance = None
     rep = setup_crash_reporter("myquickapp")
     assert rep.app_name == "myquickapp"
     assert CrashReporter.get_instance() is rep
+    assert setup_crash_reporter("myquickapp") is rep
+
+
+def test_crash_reporter_dedup_and_size_rotation(tmp_path):
+    rep = CrashReporter(
+        app_name="dedup",
+        webhook_url=None,
+        auto_hook_kivy=False,
+        max_log_bytes=65_536,
+    )
+    log_path = tmp_path / "dedup.log"
+    rep.log_paths = [str(log_path)]
+    for _ in range(25):
+        rep.emit("CRITICAL", "Frame error", traceback="Traceback: identical frame")
+    text = log_path.read_text(encoding="utf-8")
+    assert text.count("Traceback: identical frame") == 3
+    assert "Suppressing further identical repeated tracebacks" in text

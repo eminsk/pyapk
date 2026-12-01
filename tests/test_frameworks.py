@@ -205,14 +205,11 @@ def test_sitecustomize_generation_and_pyjnius_patch() -> None:
     code = _generate_sitecustomize_script()
     assert b"_pureapk_patch_pyjnius" in code
     assert b"_JavaClass__cls_storage" in code
-    assert b"_pureapk_hook_kivy" in code
-    assert b"remove_android_splash" in code
-    assert b"safe_get_dpi" in code
+    assert b"safe_get_dpi" not in code
 
     user_code = b"print('custom user sitecustomize')\n"
     merged = _generate_sitecustomize_script(user_code)
-    assert b"_pureapk_patch_pyjnius" in merged
-    assert b"print('custom user sitecustomize')" in merged
+    assert b"custom user sitecustomize" in merged
 
 
 def test_pack_kivy_embeds_enhanced_sitecustomize(tmp_path: Path) -> None:
@@ -238,7 +235,6 @@ def test_pack_kivy_embeds_enhanced_sitecustomize(tmp_path: Path) -> None:
             assert sc_f is not None
             sc_text = sc_f.read()
             assert b"_pureapk_patch_pyjnius" in sc_text
-            assert b"_pureapk_hook_kivy" in sc_text
 
 
 def test_compile_py_bytecode_safety(tmp_path: Path) -> None:
@@ -255,3 +251,173 @@ def test_compile_py_bytecode_safety(tmp_path: Path) -> None:
     # it safely returns None rather than generating invalid host bytecode
     res_fake = _compile_py_bytecode(py_file, "test.py", target_version="2.7")
     assert res_fake is None
+
+
+def test_exceptiongroup_shim_and_bundle_packages(tmp_path: Path) -> None:
+    import sys
+    import types
+    from pureapk.frameworks import _EXCEPTIONGROUP_SHIM_CODE
+
+    ns: dict[str, object] = {}
+    exec(_EXCEPTIONGROUP_SHIM_CODE, ns)
+    # Test BaseExceptionGroup / ExceptionGroup class logic inside shim directly even on Py >=3.11
+    orig_ver = sys.version_info
+    saved_mod = sys.modules.pop("exceptiongroup", None)
+    try:
+        sys.version_info = (3, 10, 10, "final", 0)  # type: ignore[assignment]
+        exec(_EXCEPTIONGROUP_SHIM_CODE, ns)
+        assert "exceptiongroup" in sys.modules
+        eg_mod = sys.modules["exceptiongroup"]
+        assert isinstance(eg_mod, types.ModuleType)
+        eg = eg_mod.ExceptionGroup("test", [ValueError("a"), TypeError("b")])
+        matched, rest = eg.split(ValueError)
+        assert len(matched.exceptions) == 1 and isinstance(matched.exceptions[0], ValueError)
+        assert len(rest.exceptions) == 1 and isinstance(rest.exceptions[0], TypeError)
+    finally:
+        sys.version_info = orig_ver  # type: ignore[assignment]
+        if saved_mod is not None:
+            sys.modules["exceptiongroup"] = saved_mod
+        else:
+            sys.modules.pop("exceptiongroup", None)
+
+    # Test KivyAppHelper.bundle_packages + android compat patches + binary stripping + android shim
+    fake_site = tmp_path / "site_pkg"
+    (fake_site / "kivymd").mkdir(parents=True)
+    (fake_site / "kivymd" / "__init__.py").write_text(
+        'if "READTHEDOCS" not in os.environ:\n    kivy.require("2.3.0")\n',
+        encoding="utf-8",
+    )
+    (fake_site / "kivymd" / "native.pyd").write_bytes(b"MZ_WIN_HOST")
+    (fake_site / "asyncgui.py").write_text("x = 1\n", encoding="utf-8")
+
+    applibs = tmp_path / "app" / "_applibs"
+    res = KivyAppHelper.bundle_packages(
+        applibs,
+        ["kivymd", "asyncgui"],
+        site_packages=fake_site,
+    )
+    assert "kivymd" in res["bundled"]
+    assert "asyncgui.py" in res["bundled"]
+    assert "kivymd/__init__.py" in res["patched"]
+    assert not (applibs / "kivymd" / "native.pyd").exists()
+    patched_txt = (applibs / "kivymd" / "__init__.py").read_text(encoding="utf-8")
+    compile(patched_txt, "kivymd/__init__.py", "exec")  # must not break indentation
+
+    assert KivyAppHelper.ensure_android_shim(applibs) is True
+    assert (applibs / "android" / "permissions.py").is_file()
+    assert (applibs / "android" / "runnable.py").is_file()
+    init_src = (applibs / "android" / "__init__.py").read_text(encoding="utf-8")
+    assert "\nmActivity = None" not in init_src
+    assert "def __getattr__" in init_src
+    assert KivyAppHelper.ensure_android_shim(applibs) is False
+
+
+def test_pack_kivy_with_permissions_legacy_storage_and_spec(tmp_path: Path) -> None:
+    proj = tmp_path / "clean_proj"
+    KivyAppHelper.init_project(proj, title="DemoCleaner")
+    (proj / "buildozer.spec").write_text(
+        "[app]\n"
+        "title = DemoCleaner\n"
+        "package.name = democleaner\n"
+        "package.domain = org.eminsk\n"
+        "version = 2.1.0\n"
+        "android.permissions = INTERNET, READ_EXTERNAL_STORAGE\n",
+        encoding="utf-8",
+    )
+    lib_dir = proj / "lib" / "arm64-v8a"
+    lib_dir.mkdir(parents=True)
+    (lib_dir / "libpython3.10.so").write_bytes(b"\x7fELF")
+
+    out_apk = tmp_path / "demo_cleaner.apk"
+    KivyAppHelper.pack_app(
+        proj,
+        out_apk,
+        version_code=7,
+        permissions=["WRITE_EXTERNAL_STORAGE"],
+        request_legacy_external_storage=True,
+        seed_android_shim=True,
+    )
+    assert out_apk.exists()
+    with APK(out_apk) as apk:
+        assert apk.package_name == "org.eminsk.democleaner"
+        assert apk.version_code == 7
+        assert apk.version_name == "2.1.0"
+        assert "android.permission.INTERNET" in apk.permissions
+        assert "android.permission.READ_EXTERNAL_STORAGE" in apk.permissions
+        assert "android.permission.WRITE_EXTERNAL_STORAGE" in apk.permissions
+        app_elem = next(c for c in apk.manifest._root.children if c.tag == "application")
+        assert app_elem.attributes["requestLegacyExternalStorage"].value == "true"
+
+
+def test_inject_sitecustomize_into_main_ast_safety() -> None:
+    from pureapk.frameworks import _inject_sitecustomize_into_main
+
+    src = (
+        b'"""Entrypoint docstring."""\n'
+        b"from __future__ import annotations\n"
+        b"import sys\n"
+        b"print('ok')\n"
+    )
+    out = _inject_sitecustomize_into_main(src).decode("utf-8")
+    compile(out, "main.py", "exec")  # Raises SyntaxError if placed before __future__
+    assert out.index("from __future__ import annotations") < out.index("import sitecustomize")
+    assert _inject_sitecustomize_into_main(out.encode("utf-8")) == out.encode("utf-8")
+
+    enc_src = b"# -*- coding: utf-8 -*-\nimport os\nprint(os.name)\n"
+    enc_out = _inject_sitecustomize_into_main(enc_src).decode("utf-8")
+    compile(enc_out, "main.py", "exec")
+    assert enc_out.startswith("# -*- coding: utf-8 -*-")
+    assert "import sitecustomize" in enc_out
+
+
+def test_pack_kivy_embeds_exceptiongroup_and_main_bootstrap_no_stale_pyc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tarfile
+    import pureapk.frameworks as fw
+
+    proj = tmp_path / "py310_proj"
+    KivyAppHelper.init_project(proj, title="Py310Boot")
+    # Pre-existing _applibs directory (regression test for AssetExtract parent dir ordering)
+    KivyAppHelper.ensure_android_shim(proj / "_applibs")
+    (proj / "main.py").write_text(
+        '"""App entry."""\nfrom __future__ import annotations\nimport exceptiongroup\n',
+        encoding="utf-8",
+    )
+    orig_main_on_disk = (proj / "main.py").read_text(encoding="utf-8")
+
+    rt_dir = tmp_path / "rt_dir"
+    (rt_dir / "lib" / "arm64-v8a").mkdir(parents=True)
+    (rt_dir / "lib" / "arm64-v8a" / "libpython3.10.so").write_bytes(b"\x7fELF_PY310")
+    (rt_dir / "sitecustomize.pyc").write_bytes(b"STALE_RUNTIME_PYC")
+
+    monkeypatch.setattr(fw, "_find_python", lambda _ver="3.10": None)
+
+    out_apk = tmp_path / "py310_boot.apk"
+    KivyAppHelper.pack_app(proj, out_apk, runtime_apk=rt_dir)
+
+    # Original main.py on disk must stay untouched
+    assert (proj / "main.py").read_text(encoding="utf-8") == orig_main_on_disk
+
+    with APK(out_apk) as apk:
+        tar_bytes = apk.read("assets/private.tar")
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as tf:
+            members = tf.getmembers()
+            names = [m.name for m in members]
+            assert "_applibs" in names
+            assert "_applibs/exceptiongroup.py" in names
+            # Parent DIRTYPE entry must strictly precede child file entry (required by p4a AssetExtract.java)
+            assert names.index("_applibs") < names.index("_applibs/exceptiongroup.py")
+            assert sum(1 for m in members if m.name == "_applibs") == 1
+            assert "sitecustomize.py" in names
+            assert "sitecustomize.pyc" not in names
+
+            eg_src = tf.extractfile("_applibs/exceptiongroup.py").read().decode("utf-8")  # type: ignore[union-attr]
+            ns: dict[str, object] = {}
+            exec(eg_src, ns)
+            eg_cls = ns["ExceptionGroup"]
+            assert eg_cls("boom", [ValueError("x")]).subgroup(ValueError) is not None  # type: ignore[operator]
+
+            packed_main = tf.extractfile("main.py").read().decode("utf-8")  # type: ignore[union-attr]
+            compile(packed_main, "main.py", "exec")
+            assert packed_main.index("from __future__ import annotations") < packed_main.index("import sitecustomize")

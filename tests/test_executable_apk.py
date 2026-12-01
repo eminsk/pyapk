@@ -31,9 +31,8 @@ def test_kivy_pack_app_produces_fully_runnable_apk(tmp_path: Path) -> None:
     assert output_apk.exists()
 
     with APK(output_apk) as apk:
-        # 1. Contains bundled assets/private.tar and private.mp3 (p4a standard)
+        # 1. Contains bundled assets/private.tar (p4a standard)
         assert "assets/private.tar" in apk.filenames
-        assert "assets/private.mp3" in apk.filenames
         assert "main.py" not in apk.filenames
         assert "main.pyc" not in apk.filenames
         assert "buildozer.spec" not in apk.filenames
@@ -148,7 +147,6 @@ def test_pygame_pack_app_produces_fully_runnable_apk(tmp_path: Path) -> None:
 
     with APK(output_apk) as apk:
         assert "assets/private.tar" in apk.filenames
-        assert "assets/private.mp3" in apk.filenames
         assert "classes.dex" in apk.filenames
         assert "AndroidManifest.xml" in apk.filenames
         assert "main.py" not in apk.filenames

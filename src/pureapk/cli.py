@@ -377,6 +377,10 @@ def cmd_prepare_runtime(args: argparse.Namespace) -> int:
 
 def cmd_pack_kivy(args: argparse.Namespace) -> int:
     from pureapk.frameworks import KivyAppHelper
+    raw_perms = getattr(args, "permissions", None)
+    perms = [p.strip() for p in raw_perms.split(",") if p.strip()] if raw_perms else None
+    raw_pkgs = getattr(args, "packages", None)
+    pkgs = [p.strip() for p in raw_pkgs.split(",") if p.strip()] if raw_pkgs else None
     KivyAppHelper.pack_app(
         args.source_dir,
         args.output,
@@ -389,6 +393,14 @@ def cmd_pack_kivy(args: argparse.Namespace) -> int:
         alias=getattr(args, "alias", None),
         runtime_apk=getattr(args, "runtime_apk", None),
         skeleton=getattr(args, "skeleton", False),
+        version_code=getattr(args, "version_code", None),
+        version_name=getattr(args, "version_name", None),
+        permissions=perms,
+        request_legacy_external_storage=(True if getattr(args, "legacy_storage", False) else None),
+        min_sdk=getattr(args, "min_sdk", None),
+        target_sdk=getattr(args, "target_sdk", None),
+        packages=pkgs,
+        seed_android_shim=getattr(args, "seed_android_shim", False),
     )
     print(f"Successfully packaged Kivy APK ({'release' if getattr(args, 'release', False) else 'debug'}): {args.output}")
     return 0
@@ -974,6 +986,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack_kivy.add_argument("--alias", help="Key alias in keystore")
     p_pack_kivy.add_argument("--runtime-apk", help="Path to base p4a/Kivy runtime APK or directory to bundle lib/*.so and classes*.dex")
     p_pack_kivy.add_argument("--skeleton", action="store_true", help="Build lightweight skeleton APK without bundling native Python/Kivy runtime")
+    p_pack_kivy.add_argument("--version-code", type=int, help="Android versionCode override")
+    p_pack_kivy.add_argument("--version-name", help="Android versionName override")
+    p_pack_kivy.add_argument("--permissions", help="Comma-separated Android permissions (e.g. READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE)")
+    p_pack_kivy.add_argument("--legacy-storage", action="store_true", help="Enable android:requestLegacyExternalStorage=true for Android 10 (API 29)")
+    p_pack_kivy.add_argument("--min-sdk", type=int, help="Android minSdkVersion override")
+    p_pack_kivy.add_argument("--target-sdk", type=int, help="Android targetSdkVersion override")
+    p_pack_kivy.add_argument("--packages", help="Comma-separated pure-Python packages from environment to bundle into _applibs")
+    p_pack_kivy.add_argument("--seed-android-shim", action="store_true", help="Bundle pure-Python android/android.permissions shim when absent")
 
     # pack-pygame
     p_pack_pygame = subparsers.add_parser("pack-pygame", help="Pack a Pygame project directory into an APK")

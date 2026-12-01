@@ -227,15 +227,19 @@ class AxmlElement:
 
             attr_parts.append(f'xmlns:android="{ANDROID_NS}"')
 
+        from xml.sax.saxutils import escape as _xml_escape
+
         for k, v in self.attributes.items():
+
+            val_esc = _xml_escape(str(v.value), {'"': "&quot;"})
 
             if v.namespace == ANDROID_NS and not k.startswith("android:"):
 
-                attr_parts.append(f'android:{k}="{v.value}"')
+                attr_parts.append(f'android:{k}="{val_esc}"')
 
             else:
 
-                attr_parts.append(f'{k}="{v.value}"')
+                attr_parts.append(f'{k}="{val_esc}"')
 
         attrs_str = (" " + " ".join(attr_parts)) if attr_parts else ""
 
@@ -1056,14 +1060,31 @@ ANDROID_ATTR_RESOURCE_IDS: Dict[str, int] = {
     "installLocation": 0x010102B7,
     "xlargeScreens": 0x010102BF,
     "hardwareAccelerated": 0x010102D3,
+    "largeHeap": 0x0101035A,
     "supportsRtl": 0x010103AF,
-    "roundIcon": 0x0101052C,
     "extractNativeLibs": 0x010104EA,
+    "fullBackupContent": 0x010104EB,
     "usesCleartextTraffic": 0x010104EC,
+    "resizeableActivity": 0x010104F6,
+    "networkSecurityConfig": 0x01010527,
+    "roundIcon": 0x0101052C,
     "maxSdkVersion": 0x01010271,
     "compileSdkVersion": 0x01010572,
     "compileSdkVersionCodename": 0x01010573,
+    "foregroundServiceType": 0x01010599,
+    "requestLegacyExternalStorage": 0x01010603,
+    "preserveLegacyExternalStorage": 0x01010614,
+    "usesPermissionFlags": 0x01010644,
+    "requestRawExternalStorageAccess": 0x0101064A,
 }
+
+
+def normalize_permission(perm: str) -> str:
+    """Normalize short Android permission names (e.g. 'INTERNET' -> 'android.permission.INTERNET')."""
+    cleaned = perm.strip()
+    if cleaned and "." not in cleaned:
+        return f"android.permission.{cleaned}"
+    return cleaned
 
 
 class AxmlEncoder:
@@ -1248,6 +1269,97 @@ class AxmlEncoder:
         return header + sp_chunk + res_map_chunk + body
 
     @classmethod
+    def _patch_via_xml_roundtrip(
+        cls,
+        axml_bytes: bytes,
+        package_name: Optional[str] = None,
+        app_label: Optional[str] = None,
+        version_code: Optional[int] = None,
+        version_name: Optional[str] = None,
+        permissions: Optional[Sequence[str]] = None,
+        min_sdk: Optional[int] = None,
+        target_sdk: Optional[int] = None,
+        request_legacy_external_storage: Optional[bool] = None,
+        orientation: Optional[str] = None,
+    ) -> Optional[bytes]:
+        """Decode binary AXML to XML, mutate attributes/tags cleanly, and re-encode to binary AXML."""
+        manifest = AndroidManifest(axml_bytes)
+        if manifest._root is None:
+            return None
+        ET.register_namespace("android", ANDROID_NS)
+        root = ET.fromstring(manifest._root.to_xml_string())
+
+        def _a(name: str) -> str:
+            return f"{{{ANDROID_NS}}}{name}"
+
+        old_pkg = root.attrib.get("package")
+        if package_name:
+            root.attrib["package"] = package_name
+        if version_code is not None:
+            root.attrib[_a("versionCode")] = str(int(version_code))
+        if version_name:
+            root.attrib[_a("versionName")] = str(version_name)
+
+        if min_sdk is not None or target_sdk is not None:
+            uses_sdk = root.find("uses-sdk")
+            if uses_sdk is None:
+                uses_sdk = ET.Element("uses-sdk")
+                root.insert(0, uses_sdk)
+            if min_sdk is not None:
+                uses_sdk.attrib[_a("minSdkVersion")] = str(int(min_sdk))
+            if target_sdk is not None:
+                uses_sdk.attrib[_a("targetSdkVersion")] = str(int(target_sdk))
+
+        if permissions:
+            existing = {
+                el.attrib.get(_a("name")) or el.attrib.get("name")
+                for el in root.findall("uses-permission")
+            }
+            app_index = next(
+                (idx for idx, ch in enumerate(list(root)) if ch.tag == "application"),
+                len(list(root)),
+            )
+            for raw_perm in permissions:
+                norm_perm = normalize_permission(raw_perm)
+                if norm_perm and norm_perm not in existing:
+                    existing.add(norm_perm)
+                    perm_el = ET.Element("uses-permission", {_a("name"): norm_perm})
+                    root.insert(app_index, perm_el)
+                    app_index += 1
+
+        app_elem = root.find("application")
+        if app_elem is not None:
+            if app_label:
+                cur_lbl = app_elem.attrib.get(_a("label"), "")
+                if not cur_lbl.startswith("@"):
+                    app_elem.attrib[_a("label")] = app_label
+            if request_legacy_external_storage is not None:
+                app_elem.attrib[_a("requestLegacyExternalStorage")] = (
+                    "true" if request_legacy_external_storage else "false"
+                )
+
+            orient_map = {"portrait": "1", "landscape": "0", "sensor": "4", "unspecified": "-1"}
+            for act in app_elem.findall("activity"):
+                if app_label:
+                    cur_act_lbl = act.attrib.get(_a("label"), "")
+                    if not cur_act_lbl.startswith("@"):
+                        act.attrib[_a("label")] = app_label
+                if orientation:
+                    act.attrib[_a("screenOrientation")] = orient_map.get(orientation.lower(), orientation)
+
+        if old_pkg and package_name and old_pkg != package_name:
+            for elem in root.iter():
+                for attr_key in (_a("name"), "name", _a("authorities")):
+                    val = elem.attrib.get(attr_key)
+                    if isinstance(val, str):
+                        if val == old_pkg:
+                            elem.attrib[attr_key] = package_name
+                        elif val.startswith(old_pkg + "."):
+                            elem.attrib[attr_key] = package_name + val[len(old_pkg) :]
+
+        return cls.encode(ET.tostring(root, encoding="unicode"))
+
+    @classmethod
     def patch_binary_axml(
         cls,
         axml_bytes: bytes,
@@ -1256,10 +1368,37 @@ class AxmlEncoder:
         version_code: Optional[int] = None,
         version_name: Optional[str] = None,
         permissions: Optional[Sequence[str]] = None,
+        *,
+        min_sdk: Optional[int] = None,
+        target_sdk: Optional[int] = None,
+        request_legacy_external_storage: Optional[bool] = None,
+        orientation: Optional[str] = None,
     ) -> bytes:
-        """Patches package_name, app_label, version_code, version_name, and injects permissions into binary AXML."""
+        """Patches binary AXML metadata, SDK levels, flags, and permissions cleanly."""
         if len(axml_bytes) < 36 or axml_bytes[:2] != b"\x03\x00":
             return axml_bytes
+
+        norm_perms = [normalize_permission(p) for p in (permissions or ()) if p and p.strip()]
+        if (
+            min_sdk is not None
+            or target_sdk is not None
+            or request_legacy_external_storage is not None
+            or orientation is not None
+        ):
+            rebuilt = cls._patch_via_xml_roundtrip(
+                axml_bytes,
+                package_name=package_name,
+                app_label=app_label,
+                version_code=version_code,
+                version_name=version_name,
+                permissions=norm_perms,
+                min_sdk=min_sdk,
+                target_sdk=target_sdk,
+                request_legacy_external_storage=request_legacy_external_storage,
+                orientation=orientation,
+            )
+            if rebuilt is not None:
+                return rebuilt
 
         from pureapk.resources import _build_string_pool
 
@@ -1318,14 +1457,26 @@ class AxmlEncoder:
             pos += cs
 
         # Inject additional uses-permission elements if provided
-        if permissions and perm_chunks_pos is not None:
+        if norm_perms and perm_chunks_pos is None:
+            rebuilt = cls._patch_via_xml_roundtrip(
+                axml_bytes,
+                package_name=package_name,
+                app_label=app_label,
+                version_code=version_code,
+                version_name=version_name,
+                permissions=norm_perms,
+            )
+            if rebuilt is not None:
+                return rebuilt
+
+        if norm_perms and perm_chunks_pos is not None:
             _, _, cs_start = struct.unpack_from("<HHI", body, perm_chunks_pos)
             end_pos = perm_chunks_pos + cs_start
             _, _, cs_end = struct.unpack_from("<HHI", body, end_pos)
             insert_point = end_pos + cs_end
 
             new_chunks = bytearray()
-            for perm in permissions:
+            for perm in norm_perms:
                 if perm in existing_perms:
                     continue
                 existing_perms.add(perm)

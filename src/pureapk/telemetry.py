@@ -77,17 +77,21 @@ class CrashReporter:
         webhook_url: Optional[str] = None,
         secondary_url: Optional[str] = None,
         auto_hook_kivy: bool = True,
+        max_log_bytes: int = 1_048_576,
     ) -> None:
         self.app_name = app_name
         self.webhook_url = webhook_url or os.environ.get("PUREAPK_TELEMETRY_URL")
         self.secondary_url = secondary_url or os.environ.get("PUREAPK_SECONDARY_URL")
         self.auto_hook_kivy = auto_hook_kivy
+        self.max_log_bytes = max(65_536, int(max_log_bytes))
         self.log_paths: List[str] = []
         self._queue: queue.Queue[Dict[str, Any]] = queue.Queue(maxsize=3000)
         self._session = time.strftime("%Y%m%d-%H%M%S")
         self._started = False
         self._device_cache: Dict[str, Any] = {}
         self._orig_excepthook = sys.excepthook
+        self._seen_tb_counts: Dict[str, int] = {}
+        self._suppressed_notice_written: set[str] = set()
 
     @classmethod
     def get_instance(cls) -> "CrashReporter":
@@ -112,8 +116,13 @@ class CrashReporter:
         seen = set()
         cleaned = []
         for p in paths:
-            if p not in seen:
+            try:
+                canon = os.path.realpath(p)
+            except Exception:
+                canon = os.path.abspath(p)
+            if p not in seen and canon not in seen:
                 seen.add(p)
+                seen.add(canon)
                 cleaned.append(p)
                 try:
                     os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -171,15 +180,46 @@ class CrashReporter:
 
         for p in self.log_paths:
             try:
+                if os.path.isfile(p) and os.path.getsize(p) >= self.max_log_bytes:
+                    old_p = f"{p}.1"
+                    try:
+                        os.replace(p, old_p)
+                    except Exception:
+                        with open(p, "w", encoding="utf-8") as fh:
+                            fh.write("")
                 with open(p, "a", encoding="utf-8") as fh:
                     fh.write(line)
             except Exception:
                 pass
 
+    def _should_suppress_duplicate(self, level: str, msg: str, extra: Dict[str, Any]) -> bool:
+        """Rate-limits repetitive identical EventLoop/frame exceptions so logs never bloat."""
+        tb = extra.get("traceback")
+        key = tb or (msg if level.upper() in ("CRITICAL", "ERROR") else "")
+        if not key:
+            return False
+        count = self._seen_tb_counts.get(key, 0) + 1
+        self._seen_tb_counts[key] = count
+        if count <= 3:
+            return False
+        if key not in self._suppressed_notice_written:
+            self._suppressed_notice_written.add(key)
+            note = {
+                "time": time.strftime("%H:%M:%S"),
+                "level": "WARNING",
+                "msg": "Suppressing further identical repeated tracebacks in this session",
+                "device": self._device_cache,
+                "extra": {},
+            }
+            self._write_local(note)
+        return True
+
     def emit(self, level: str, msg: str, **extra: Any) -> None:
         """Asynchronously dispatches a log or telemetry event."""
         if not self._device_cache:
             self._device_cache = get_device_info()
+        if self._should_suppress_duplicate(level, msg, extra):
+            return
         item = {
             "time": time.strftime("%H:%M:%S"),
             "level": level.upper(),
@@ -294,7 +334,13 @@ def setup_crash_reporter(
     webhook_url: Optional[str] = None,
     secondary_url: Optional[str] = None,
 ) -> CrashReporter:
-    """Convenience helper to start crash reporting and telemetry."""
+    """Convenience helper to start crash reporting and telemetry (idempotent per app_name)."""
+    existing = CrashReporter._instance
+    if existing is not None and existing._started and existing.app_name == app_name:
+        if (webhook_url is None or webhook_url == existing.webhook_url) and (
+            secondary_url is None or secondary_url == existing.secondary_url
+        ):
+            return existing
     reporter = CrashReporter(app_name=app_name, webhook_url=webhook_url, secondary_url=secondary_url)
     CrashReporter._instance = reporter
     reporter.start()

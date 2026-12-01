@@ -227,6 +227,9 @@ def _detect_runtime_python_version(
     return None
 
 
+import functools
+
+@functools.lru_cache(maxsize=16)
 def _find_python(target_version: str = "3.10") -> Optional[str]:
     """Locate Python executable on host for a specific target version to compile compatible bytecode."""
     import shutil
@@ -269,17 +272,32 @@ def _find_python(target_version: str = "3.10") -> Optional[str]:
     return None
 
 
-def _compile_py_bytecode(full_path: Path, filename: str, target_version: Optional[str] = None) -> Optional[bytes]:
+def _compile_py_bytecode(
+    full_path: Optional[Path],
+    filename: str,
+    target_version: Optional[str] = None,
+    source_bytes: Optional[bytes] = None,
+) -> Optional[bytes]:
     """Compile Python source to timestamp-based .pyc bytecode compatible with target runtime version."""
     import sys
-    source_bytes = full_path.read_bytes()
+    import tempfile
+
+    raw_bytes = source_bytes if source_bytes is not None else Path(full_path).read_bytes()
     host_ver = f"{sys.version_info[0]}.{sys.version_info[1]}"
     if target_version is not None and target_version != host_ver:
         py_bin = _find_python(target_version)
         if py_bin:
+            tmp_src = None
             try:
                 import subprocess
-                import tempfile
+
+                src_path = full_path
+                if source_bytes is not None or src_path is None:
+                    with tempfile.NamedTemporaryFile(suffix=".py", delete=False) as tf_s:
+                        tf_s.write(raw_bytes)
+                        tmp_src = tf_s.name
+                    src_path = Path(tmp_src)
+
                 with tempfile.NamedTemporaryFile(suffix=".pyc", delete=False) as tmp:
                     tmp_path = tmp.name
                 res = subprocess.run(
@@ -287,7 +305,7 @@ def _compile_py_bytecode(full_path: Path, filename: str, target_version: Optiona
                         py_bin,
                         "-c",
                         "import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)",
-                        str(full_path),
+                        str(src_path),
                         tmp_path,
                     ],
                     capture_output=True,
@@ -302,6 +320,12 @@ def _compile_py_bytecode(full_path: Path, filename: str, target_version: Optiona
                     os.unlink(tmp_path)
             except Exception:
                 pass
+            finally:
+                if tmp_src and os.path.exists(tmp_src):
+                    try:
+                        os.unlink(tmp_src)
+                    except Exception:
+                        pass
         # CRITICAL: If target version differs from host but matching compiler was not found or failed,
         # DO NOT fallback to host compilation. Host compilation produces bytecode with the wrong magic number,
         # crashing Android runtime with "Bad magic number in .pyc file".
@@ -310,53 +334,262 @@ def _compile_py_bytecode(full_path: Path, filename: str, target_version: Optiona
 
     try:
         import importlib._bootstrap_external
-        code_obj = compile(source_bytes, filename, "exec")
+        code_obj = compile(raw_bytes, filename, "exec")
         return importlib._bootstrap_external._code_to_timestamp_pyc(code_obj)
     except Exception:
         return None
 
 
-def _generate_sitecustomize_script(user_script: Optional[bytes] = None) -> bytes:
-    """Generates an enhanced sitecustomize.py with PyJNIus Cython 3 compatibility and Kivy runtime safety."""
-    bootstrap = b'''# -*- coding: utf-8 -*-
-"""pureapk runtime bootstrap: sys.path, PyJNIus Cython 3 compatibility, and Kivy crash prevention."""
-import os
-import sys
+_EXCEPTIONGROUP_CLASS_DEFS = '''class BaseExceptionGroup(BaseException):
+    def __new__(cls, message, exceptions):
+        excs = tuple(exceptions)
+        if not excs:
+            raise ValueError("second argument (exceptions) must be a non-empty sequence")
+        self = super().__new__(cls, message, excs)
+        self._message = message
+        self._exceptions = excs
+        return self
 
-# 1. Add _applibs directory to sys.path if present
-_applibs = os.path.join(os.path.dirname(__file__), "_applibs")
-if os.path.isdir(_applibs) and _applibs not in sys.path:
-    sys.path.append(_applibs)
+    @property
+    def message(self):
+        return self._message
+
+    @property
+    def exceptions(self):
+        return self._exceptions
+
+    def derive(self, excs):
+        return type(self)(self._message, excs)
+
+    def subgroup(self, condition):
+        matched = []
+        for exc in self._exceptions:
+            if isinstance(exc, BaseExceptionGroup):
+                sub = exc.subgroup(condition)
+                if sub is not None:
+                    matched.append(sub)
+            elif isinstance(condition, type) and isinstance(exc, condition):
+                matched.append(exc)
+            elif isinstance(condition, tuple) and isinstance(exc, condition):
+                matched.append(exc)
+            elif callable(condition) and not isinstance(condition, type) and condition(exc):
+                matched.append(exc)
+        return self.derive(matched) if matched else None
+
+    def split(self, condition):
+        matched, rest = [], []
+        for exc in self._exceptions:
+            if isinstance(exc, BaseExceptionGroup):
+                m, r = exc.split(condition)
+                if m is not None:
+                    matched.append(m)
+                if r is not None:
+                    rest.append(r)
+            else:
+                hit = (
+                    isinstance(exc, condition)
+                    if isinstance(condition, (type, tuple))
+                    else bool(condition(exc))
+                )
+                (matched if hit else rest).append(exc)
+        return (
+            self.derive(matched) if matched else None,
+            self.derive(rest) if rest else None,
+        )
+
+    def __str__(self):
+        return f"{self._message} ({len(self._exceptions)} sub-exceptions)"
 
 
-# 1.1 Automatic pureapk crash logger to /sdcard/Download/
-def _pureapk_setup_crash_logger():
+class ExceptionGroup(BaseExceptionGroup, Exception):
+    pass
+'''
+
+_EXCEPTIONGROUP_MODULE_CODE = (
+    '"""Pure-Python Python <3.11 exceptiongroup backport bundled by pureapk."""\n'
+    '__all__ = ("BaseExceptionGroup", "ExceptionGroup")\n\n'
+    + _EXCEPTIONGROUP_CLASS_DEFS
+)
+
+
+def _make_exceptiongroup_shim_code() -> str:
+    import textwrap
+    indented = textwrap.indent(_EXCEPTIONGROUP_CLASS_DEFS, "    ")
+    return (
+        '# Python <3.11 ExceptionGroup / BaseExceptionGroup backport (needed by asyncgui/KivyMD 2/anyio on py310 runtime)\n'
+        'def _pureapk_install_exceptiongroup_shim():\n'
+        '    import sys as _sys\n'
+        '    if _sys.version_info >= (3, 11) or "exceptiongroup" in _sys.modules:\n'
+        '        return\n'
+        '    try:\n'
+        '        import importlib.util as _iu\n'
+        '        if _iu.find_spec("exceptiongroup") is not None:\n'
+        '            return\n'
+        '    except Exception:\n'
+        '        pass\n'
+        '    import builtins as _bi\n'
+        '    import types as _tp\n\n'
+        + indented
+        + '\n    mod = _tp.ModuleType("exceptiongroup")\n'
+        '    mod.BaseExceptionGroup = BaseExceptionGroup\n'
+        '    mod.ExceptionGroup = ExceptionGroup\n'
+        '    _sys.modules["exceptiongroup"] = mod\n'
+        '    if not hasattr(_bi, "BaseExceptionGroup"):\n'
+        '        _bi.BaseExceptionGroup = BaseExceptionGroup\n'
+        '    if not hasattr(_bi, "ExceptionGroup"):\n'
+        '        _bi.ExceptionGroup = ExceptionGroup\n\n\n'
+        '_pureapk_install_exceptiongroup_shim()\n'
+    )
+
+
+_EXCEPTIONGROUP_SHIM_CODE = _make_exceptiongroup_shim_code()
+
+
+def _inject_sitecustomize_into_main(main_bytes: bytes) -> bytes:
+    """Ensures packaged main.py imports sitecustomize (p4a libmain.so starts before chdir)."""
+    import ast
+    text = main_bytes.decode("utf-8", errors="replace")
+    if "sitecustomize" in text:
+        return main_bytes
     try:
-        import traceback, time
-        _orig_hook = sys.excepthook
-        def _crash_hook(exc_type, exc_val, exc_tb):
-            tb = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
-            for path in (
-                "/sdcard/Download/app_crash.log",
-                "/storage/emulated/0/Download/app_crash.log",
-                os.path.join(os.environ.get("ANDROID_PRIVATE", "."), "last_crash.txt"),
-            ):
-                try:
-                    with open(path, "a", encoding="utf-8") as f:
-                        f.write(f"[{time.ctime()}] PUREAPK CRASH:\\n{tb}\\n")
-                except Exception:
-                    pass
-            if _orig_hook:
-                try:
-                    _orig_hook(exc_type, exc_val, exc_tb)
-                except Exception:
-                    pass
-        sys.excepthook = _crash_hook
+        tree = ast.parse(text)
+    except SyntaxError:
+        return main_bytes
+
+    insert_after_line = 0
+    for idx, stmt in enumerate(tree.body):
+        is_docstring = (
+            idx == 0
+            and isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        )
+        is_future = isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__"
+        if is_docstring or is_future:
+            insert_after_line = getattr(stmt, "end_lineno", stmt.lineno)
+        else:
+            break
+
+    snippet = (
+        "import os as _po, sys as _ps\n"
+        "_pd = _po.path.dirname(_po.path.abspath(__file__))\n"
+        "if _pd not in _ps.path: _ps.path.insert(0, _pd)\n"
+        "try: import sitecustomize as _psc\n"
+        "except Exception: pass\n"
+    )
+    lines = text.splitlines(keepends=True)
+    # Keep encoding cookie lines at top when there is no docstring/__future__
+    if insert_after_line == 0:
+        for i in range(min(2, len(lines))):
+            if lines[i].lstrip().startswith("#"):
+                insert_after_line = i + 1
+            else:
+                break
+    new_lines = lines[:insert_after_line] + [snippet] + lines[insert_after_line:]
+    return "".join(new_lines).encode("utf-8")
+
+_KIVY_COMPAT_SHIM_CODE = '''# Kivy runtime compatibility helpers (Kivy 2.2.x runtime + KivyMD 2.0 graphics aliases)
+def _pureapk_patch_kivy_compat():
+    import os as _os
+    if not (_os.environ.get("ANDROID_PRIVATE") or _os.environ.get("ANDROID_ARGUMENT")):
+        return
+    try:
+        import kivy as _kivy
+        _orig_req = getattr(_kivy, "require", None)
+        def _safe_require(version):
+            try:
+                if _orig_req:
+                    return _orig_req(version)
+            except Exception:
+                return True
+        _kivy.require = _safe_require
+    except Exception:
+        pass
+    try:
+        import kivy.graphics as _kg
+        import kivy.graphics.vertex_instructions as _vi
+        from kivy.factory import Factory as _Factory
+        from kivy.graphics import Ellipse as _El, Line as _Ln, Quad as _Qd, Rectangle as _Rc, RoundedRectangle as _Rr
+        for _name, _cls in (
+            ("SmoothRoundedRectangle", _Rr),
+            ("SmoothLine", _Ln),
+            ("SmoothRectangle", _Rc),
+            ("SmoothQuad", _Qd),
+            ("SmoothEllipse", _El),
+        ):
+            if not hasattr(_kg, _name):
+                setattr(_kg, _name, _cls)
+            if not hasattr(_vi, _name):
+                setattr(_vi, _name, _cls)
+            try:
+                _Factory.register(_name, cls=_cls)
+            except Exception:
+                pass
     except Exception:
         pass
 
-_pureapk_setup_crash_logger()
 
+_pureapk_patch_kivy_compat()
+'''
+
+
+def _generate_sitecustomize_script(user_script: Optional[bytes] = None) -> bytes:
+    """Generates a clean sitecustomize.py ensuring sys.path for _applibs, py310 compat shims, and PyJNIus fixes."""
+    if user_script:
+        user_str = user_script.decode("utf-8", errors="replace")
+        header_parts = []
+        if "_applibs" not in user_str:
+            header_parts.append(
+                'import os, sys\n'
+                '_app_root = os.path.dirname(__file__)\n'
+                'for _sub in ("_applibs", "src", "packages"):\n'
+                '    _p = os.path.join(_app_root, _sub)\n'
+                '    if os.path.isdir(_p) and _p not in sys.path:\n'
+                '        sys.path.insert(0, _p)'
+            )
+        if "_pureapk_install_exceptiongroup_shim" not in user_str and "exceptiongroup" not in user_str:
+            header_parts.append(_EXCEPTIONGROUP_SHIM_CODE.strip())
+        if "_patch_pyjnius" not in user_str and "_pureapk_patch_pyjnius" not in user_str and "cls_storage" not in user_str:
+            header_parts.append(
+                '# PyJNIus Cython 3 compatibility patch (_JavaClass__cls_storage)\n'
+                'try:\n'
+                '    import jnius.jnius as _jj\n'
+                '    if hasattr(_jj, "JavaClass"):\n'
+                '        _orig_getattr = getattr(_jj.JavaClass, "__getattr__", None)\n'
+                '        def _safe_getattr(self, name):\n'
+                '            if "cls_storage" in name:\n'
+                '                for k in ("_JavaClass__cls_storage", "_Class__cls_storage", "__cls_storage"):\n'
+                '                    v = getattr(type(self), k, None) or getattr(self, "__dict__", {}).get(k)\n'
+                '                    if v is not None: return v\n'
+                '            if _orig_getattr: return _orig_getattr(self, name)\n'
+                '            raise AttributeError(f"\'{type(self).__name__}\' object has no attribute \'{name}\'")\n'
+                '        _jj.JavaClass.__getattr__ = _safe_getattr\n'
+                'except Exception:\n'
+                '    pass'
+            )
+        if header_parts:
+            return ("\n".join(header_parts) + "\n\n# --- User custom sitecustomize.py ---\n").encode("utf-8") + user_script
+        return user_script
+
+    bootstrap = (
+        '''# -*- coding: utf-8 -*-
+"""pureapk runtime bootstrap: sys.path, Python 3.10 shims, Kivy compat, and PyJNIus fixes."""
+import os
+import sys
+
+# 1. Add _applibs, src, and packages directories to sys.path if present
+_pureapk_root = os.path.dirname(__file__)
+for _sub in ("_applibs", "src", "packages"):
+    _sub_path = os.path.join(_pureapk_root, _sub)
+    if os.path.isdir(_sub_path) and _sub_path not in sys.path:
+        sys.path.insert(0, _sub_path)
+
+
+'''
+        + _EXCEPTIONGROUP_SHIM_CODE
+        + "\n\n"
+        + _KIVY_COMPAT_SHIM_CODE
+        + '''
 
 # 2. PyJNIus Cython 3 compatibility patch (_JavaClass__cls_storage)
 def _pureapk_patch_pyjnius():
@@ -426,86 +659,8 @@ def _pureapk_patch_pyjnius():
 
 
 _pureapk_patch_pyjnius()
-
-
-# 3. Kivy EventLoop splash screen & metrics safety hooks
-def _pureapk_hook_kivy():
-    try:
-        import builtins
-        _orig_import = builtins.__import__
-
-        def _hooked_import(name, *args, **kwargs):
-            mod = _orig_import(name, *args, **kwargs)
-            if name == "kivy.base" or name.startswith("kivy.base."):
-                try:
-                    from kivy.base import EventLoopBase
-                    if not getattr(EventLoopBase, "_pureapk_splash_patched", False):
-                        orig_splash = getattr(EventLoopBase, "remove_android_splash", None)
-                        def _safe_remove_splash(self=None):
-                            try:
-                                if orig_splash:
-                                    orig_splash(self)
-                                else:
-                                    import android
-                                    if hasattr(android, "remove_presplash"):
-                                        android.remove_presplash()
-                            except Exception:
-                                pass
-                        EventLoopBase.remove_android_splash = _safe_remove_splash
-                        EventLoopBase._pureapk_splash_patched = True
-
-                        # Hook Kivy ExceptionManager to prevent silent crashes
-                        from kivy.base import ExceptionHandler, ExceptionManager
-                        class _SafeHandler(ExceptionHandler):
-                            def handle_exception(_self, inst):
-                                import traceback
-                                tb = traceback.format_exc()
-                                for p in ("/sdcard/Download/app_crash.log", os.path.join(os.environ.get("ANDROID_PRIVATE", "."), "last_crash.txt")):
-                                    try:
-                                        with open(p, "a", encoding="utf-8") as f:
-                                            f.write(f"KIVY EXCEPTION:\\n{tb}\\n")
-                                    except Exception:
-                                        pass
-                                return ExceptionManager.PASS
-                        ExceptionManager.add_handler(_SafeHandler())
-                except Exception:
-                    pass
-            elif name == "kivy.metrics" or name.startswith("kivy.metrics."):
-                try:
-                    import kivy.metrics
-                    from kivy.properties import AliasProperty
-                    if not getattr(kivy.metrics, "_pureapk_metrics_patched", False):
-                        def _safe_get_dpi(self=None, force_recompute=False):
-                            return 320.0
-                        def _safe_get_density(self=None, force_recompute=False):
-                            return 2.0
-                        def _safe_get_fs(self=None, force_recompute=False):
-                            return 1.0
-
-                        kivy.metrics.MetricsBase.dpi = AliasProperty(_safe_get_dpi, None)
-                        kivy.metrics.MetricsBase.density = AliasProperty(_safe_get_density, None)
-                        kivy.metrics.MetricsBase.fontscale = AliasProperty(_safe_get_fs, None)
-                        kivy.metrics.MetricsBase.get_dpi = _safe_get_dpi
-                        kivy.metrics.MetricsBase.get_fontscale = _safe_get_fs
-                        if hasattr(kivy.metrics, "sync_pixel_scale"):
-                            try:
-                                kivy.metrics.sync_pixel_scale(320.0, 2.0, 1.0)
-                            except Exception:
-                                pass
-                        kivy.metrics._pureapk_metrics_patched = True
-                except Exception:
-                    pass
-            return mod
-
-        builtins.__import__ = _hooked_import
-    except Exception:
-        pass
-
-
-_pureapk_hook_kivy()
 '''
-    if user_script:
-        return bootstrap + b"\n\n# --- User custom sitecustomize.py ---\n" + user_script
+    ).encode("utf-8")
     return bootstrap
 
 
@@ -526,28 +681,14 @@ def _pack_framework_project(
     # Optional runtime template APK / directory
     rt_zf: Optional[zipfile.ZipFile] = None
     rt_dir: Optional[Path] = None
-    rt_sitecustomize: Optional[bytes] = None
     if runtime_apk:
         rt_p = Path(runtime_apk)
         if not rt_p.exists():
             raise FileNotFoundError(f"Runtime APK or directory not found: {runtime_apk}")
         if rt_p.is_dir():
             rt_dir = rt_p
-            if (rt_p / "sitecustomize.pyc").exists():
-                rt_sitecustomize = (rt_p / "sitecustomize.pyc").read_bytes()
         else:
             rt_zf = zipfile.ZipFile(rt_p, "r")
-            if "assets/private.tar" in rt_zf.namelist():
-                try:
-                    with tarfile.open(fileobj=io.BytesIO(rt_zf.read("assets/private.tar"))) as btf:
-                        for member in btf.getmembers():
-                            if member.name.lstrip("./") == "sitecustomize.pyc":
-                                extr = btf.extractfile(member)
-                                if extr:
-                                    rt_sitecustomize = extr.read()
-                                break
-                except Exception:
-                    pass
 
     try:
         # 1. Native shared libraries (lib/ -> lib/)
@@ -594,6 +735,11 @@ def _pack_framework_project(
         res_dir = src / "res"
         added_res_entries = set()
         custom_icon_bytes = (src / "icon.png").read_bytes() if (src / "icon.png").is_file() else None
+        custom_presplash_bytes = (
+            (src / "presplash.png").read_bytes()
+            if (src / "presplash.png").is_file()
+            else ((src / "presplash.jpg").read_bytes() if (src / "presplash.jpg").is_file() else None)
+        )
         if res_dir.is_dir():
             for root_r, _, files_r in os.walk(res_dir):
                 for f in files_r:
@@ -610,6 +756,8 @@ def _pack_framework_project(
                     if arc_r not in added_res_entries:
                         if custom_icon_bytes and f in ("icon.png", "ic_launcher.png"):
                             builder.add_bytes(arc_r, custom_icon_bytes)
+                        elif custom_presplash_bytes and f in ("presplash.png", "presplash.jpg"):
+                            builder.add_bytes(arc_r, custom_presplash_bytes)
                         else:
                             builder.add_file(full_r, arc_r)
                         added_res_entries.add(arc_r)
@@ -619,6 +767,8 @@ def _pack_framework_project(
                     base_fn = name.rsplit("/", 1)[-1]
                     if custom_icon_bytes and base_fn in ("icon.png", "ic_launcher.png"):
                         builder.add_bytes(name, custom_icon_bytes)
+                    elif custom_presplash_bytes and base_fn in ("presplash.png", "presplash.jpg"):
+                        builder.add_bytes(name, custom_presplash_bytes)
                     else:
                         builder.add_bytes(name, rt_zf.read(name))
                     added_res_entries.add(name)
@@ -686,33 +836,54 @@ def _pack_framework_project(
                 "assets",
                 "META-INF",
                 ".git",
+                ".github",
                 ".venv",
                 "__pycache__",
                 ".pytest_cache",
+                ".mypy_cache",
+                ".ruff_cache",
                 ".idea",
                 ".vscode",
                 "dist",
                 "build",
                 "tests",
                 "asm",
+                "docs",
+                "debian",
+                "scripts",
+                "temp",
+                ".user_uploaded",
             )
-            excluded_exts = (".apk", ".aab", ".ipa", ".msix", ".dex", ".exe", ".dll", ".pyd", ".ico", ".keystore", ".jks", ".p12", ".whl")
+            excluded_exts = (
+                ".apk",
+                ".aab",
+                ".ipa",
+                ".msix",
+                ".dex",
+                ".exe",
+                ".dll",
+                ".pyd",
+                ".dylib",
+                ".ico",
+                ".keystore",
+                ".jks",
+                ".p12",
+                ".whl",
+                ".log",
+                ".coverage",
+            )
             with tarfile.open(fileobj=tar_buf, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
+                emitted_dirs: set[str] = set()
                 if has_native_so and not is_webview:
-                    import tempfile
                     user_sc_py = src / "sitecustomize.py"
                     user_sc_bytes = user_sc_py.read_bytes() if user_sc_py.is_file() else None
                     sc_code = _generate_sitecustomize_script(user_sc_bytes)
-
-                    with tempfile.NamedTemporaryFile(suffix=".py", delete=False) as sc_tmp:
-                        sc_tmp.write(sc_code)
-                        sc_tmp_path = Path(sc_tmp.name)
-                    sc_pyc = None
-                    try:
-                        sc_pyc = _compile_py_bytecode(sc_tmp_path, "sitecustomize.py", target_version=target_py_ver)
-                    finally:
-                        if sc_tmp_path.exists():
-                            sc_tmp_path.unlink()
+                    sc_pyc = _compile_py_bytecode(
+                        None,
+                        "sitecustomize.py",
+                        target_version=target_py_ver,
+                        source_bytes=sc_code,
+                    )
 
                     # Add sitecustomize.py source to tar
                     sc_src_ti = tarfile.TarInfo(name="sitecustomize.py")
@@ -722,10 +893,7 @@ def _pack_framework_project(
                     tf.addfile(sc_src_ti, io.BytesIO(sc_code))
                     has_files = True
 
-                    # Add sitecustomize.pyc bytecode if compiled or fallback to runtime template precompiled .pyc
-                    if not sc_pyc and rt_sitecustomize:
-                        sc_pyc = rt_sitecustomize
-
+                    # Only embed sitecustomize.pyc when actually compiled from sc_code
                     if sc_pyc:
                         sc_ti = tarfile.TarInfo(name="sitecustomize.pyc")
                         sc_ti.type = tarfile.REGTYPE
@@ -734,16 +902,35 @@ def _pack_framework_project(
                         tf.addfile(sc_ti, io.BytesIO(sc_pyc))
                         has_files = True
 
+                    # Seed real physical _applibs/exceptiongroup.py for Python <3.11 runtimes
+                    has_eg = (
+                        (src / "_applibs" / "exceptiongroup.py").is_file()
+                        or (src / "_applibs" / "exceptiongroup" / "__init__.py").is_file()
+                    )
+                    if not has_eg and target_py_ver in (None, "3.8", "3.9", "3.10"):
+                        eg_bytes = _EXCEPTIONGROUP_MODULE_CODE.encode("utf-8")
+                        if "_applibs" not in emitted_dirs:
+                            eg_dir = tarfile.TarInfo(name="_applibs/")
+                            eg_dir.type = tarfile.DIRTYPE
+                            eg_dir.mode = 0o755
+                            tf.addfile(eg_dir)
+                            emitted_dirs.add("_applibs")
+                        eg_ti = tarfile.TarInfo(name="_applibs/exceptiongroup.py")
+                        eg_ti.type = tarfile.REGTYPE
+                        eg_ti.size = len(eg_bytes)
+                        eg_ti.mode = 0o644
+                        tf.addfile(eg_ti, io.BytesIO(eg_bytes))
+                        has_files = True
+
                 for root, dirs, files in os.walk(src):
                     dirs[:] = [d for d in dirs if d not in excluded_top and not d.endswith((".dist-info", ".egg-info"))]
 
                     if Path(root) != src:
                         rel_dir = Path(root).relative_to(src)
-                        if rel_dir.parts[0] not in excluded_top:
-                            dir_name = rel_dir.as_posix()
-                            if not dir_name.endswith("/"):
-                                dir_name += "/"
-                            dti = tarfile.TarInfo(name=dir_name)
+                        dir_key = rel_dir.as_posix().rstrip("/")
+                        if rel_dir.parts[0] not in excluded_top and dir_key not in emitted_dirs:
+                            emitted_dirs.add(dir_key)
+                            dti = tarfile.TarInfo(name=dir_key + "/")
                             dti.type = tarfile.DIRTYPE
                             dti.mode = 0o755
                             dti.mtime = int(Path(root).stat().st_mtime)
@@ -762,9 +949,15 @@ def _pack_framework_project(
                             ".gitignore",
                             "pyproject.toml",
                             "README.md",
+                            "README_RU.md",
                             "uv.lock",
                             ".python-version",
-                        ):
+                            "package_weather.py",
+                            "package_apk.py",
+                            "pack_apk.py",
+                            "build_all_apps.py",
+                            "verify_all.py",
+                        ) or f.startswith("test_") or f.endswith("_test.py") or (f.endswith(".txt") and "crash" in f.lower()):
                             continue
                         if f.lower().endswith(excluded_exts) or f == "resources.arsc":
                             continue
@@ -772,6 +965,13 @@ def _pack_framework_project(
                             continue
                         rel_str = rel_f.as_posix()
                         file_bytes = full_f.read_bytes()
+                        modified_main = False
+                        if rel_str == "main.py" and has_native_so and not is_webview:
+                            injected = _inject_sitecustomize_into_main(file_bytes)
+                            if injected != file_bytes:
+                                file_bytes = injected
+                                modified_main = True
+
                         fti = tarfile.TarInfo(name=rel_str)
                         fti.type = tarfile.REGTYPE
                         fti.size = len(file_bytes)
@@ -780,11 +980,17 @@ def _pack_framework_project(
                         tf.addfile(fti, io.BytesIO(file_bytes))
                         has_files = True
 
-                        # Include .pyc if compiling and not already present on disk
-                        if builder._compile_py and f.endswith(".py"):
+                        # Compile only project source files (skip re-compiling external library files in _applibs/packages)
+                        is_dep_dir = rel_parts[0] in ("_applibs", "packages", "site-packages")
+                        if builder._compile_py and f.endswith(".py") and not is_dep_dir:
                             existing_pyc = full_f.parent / f"{f}c"
-                            if not existing_pyc.exists():
-                                pyc_bytes = _compile_py_bytecode(full_f, f, target_version=target_py_ver)
+                            if modified_main or not existing_pyc.exists():
+                                pyc_bytes = _compile_py_bytecode(
+                                    full_f,
+                                    f,
+                                    target_version=target_py_ver,
+                                    source_bytes=(file_bytes if modified_main else None),
+                                )
                                 if pyc_bytes:
                                     pyc_ti = tarfile.TarInfo(name=f"{rel_str}c")
                                     pyc_ti.type = tarfile.REGTYPE
@@ -796,7 +1002,6 @@ def _pack_framework_project(
             tar_bytes = tar_buf.getvalue()
             if has_files and tar_bytes:
                 builder.add_bytes("assets/private.tar", tar_bytes, compress=False)
-                builder.add_bytes("assets/private.mp3", tar_bytes, compress=False)
                 private_tar_bytes = tar_bytes
 
         # 6. resources.arsc with package_name, app_name, and "private_version" bound to private.tar SHA-1
@@ -1118,6 +1323,327 @@ android.permissions = INTERNET
         }
 
     @staticmethod
+    def apply_android_compat_patches(applibs_dir: Union[str, Path]) -> List[str]:
+        """Patches known Python UI dependencies inside _applibs for Android Kivy runtime compatibility."""
+        target = Path(applibs_dir)
+        patched: List[str] = []
+
+        kmd_init = target / "kivymd" / "__init__.py"
+        if kmd_init.is_file():
+            txt = kmd_init.read_text(encoding="utf-8", errors="ignore")
+            import re as _re
+            new_txt, n_sub = _re.subn(
+                r'kivy\.require\(\s*["\']2\.[3-9]\.\d+["\']\s*\)',
+                'pass  # patched by pureapk for Android Kivy 2.2 runtime',
+                txt,
+            )
+            if n_sub > 0:
+                kmd_init.write_text(new_txt, encoding="utf-8")
+                patched.append("kivymd/__init__.py")
+
+        myc_quant = target / "materialyoucolor" / "quantize" / "__init__.py"
+        if myc_quant.is_file():
+            myc_quant.write_text(
+                '"""Pure-Python safe fallback for Android runtime without native C++ celebi extension."""\n'
+                'try:\n'
+                '    from .celebi import QuantizeCelebi, ImageQuantizeCelebi\n'
+                'except Exception:\n'
+                '    QuantizeCelebi = None\n'
+                '    ImageQuantizeCelebi = None\n',
+                encoding="utf-8",
+            )
+            patched.append("materialyoucolor/quantize/__init__.py")
+
+        plat_utils = target / "materialyoucolor" / "utils" / "platform_utils.py"
+        if plat_utils.is_file():
+            txt = plat_utils.read_text(encoding="utf-8", errors="ignore")
+            bad_block = (
+                'if _is_android:\n'
+                '    from android import mActivity\n'
+                '    from jnius import autoclass\n'
+                '\n'
+                '    Integer = autoclass("java.lang.Integer")\n'
+                '    BuildVERSION = autoclass("android.os.Build$VERSION")\n'
+                '    context = mActivity.getApplicationContext()\n'
+                '    WallpaperManager = autoclass("android.app.WallpaperManager").getInstance(mActivity)'
+            )
+            safe_block = (
+                'Integer = None\n'
+                'BuildVERSION = None\n'
+                'context = None\n'
+                'WallpaperManager = None\n'
+                'if _is_android:\n'
+                '    try:\n'
+                '        from android import mActivity\n'
+                '        from jnius import autoclass\n'
+                '        if mActivity is not None:\n'
+                '            Integer = autoclass("java.lang.Integer")\n'
+                '            BuildVERSION = autoclass("android.os.Build$VERSION")\n'
+                '            context = mActivity.getApplicationContext()\n'
+                '            WallpaperManager = autoclass("android.app.WallpaperManager").getInstance(mActivity)\n'
+                '    except Exception:\n'
+                '        pass'
+            )
+            if bad_block in txt:
+                plat_utils.write_text(txt.replace(bad_block, safe_block), encoding="utf-8")
+                patched.append("materialyoucolor/utils/platform_utils.py")
+
+        return patched
+
+    @staticmethod
+    def _find_site_packages(explicit_dir: Optional[Union[str, Path]] = None) -> Optional[Path]:
+        import site as _site
+        import sys as _sys
+
+        if explicit_dir:
+            p = Path(explicit_dir)
+            if p.is_dir():
+                return p
+        prefix_p = Path(_sys.prefix)
+        for cand in (
+            prefix_p / "Lib" / "site-packages",
+            prefix_p / "lib" / f"python{_sys.version_info[0]}.{_sys.version_info[1]}" / "site-packages",
+        ):
+            if cand.is_dir():
+                return cand
+        for raw in _site.getsitepackages():
+            p = Path(raw)
+            if p.is_dir() and "site-packages" in p.name.lower():
+                return p
+        return Path(__file__).resolve().parent.parent
+
+    @staticmethod
+    def ensure_android_shim(applibs_dir: Union[str, Path]) -> bool:
+        """Creates a lightweight pure-Python `android` + `android.permissions` shim inside `_applibs/android` if absent."""
+        android_dir = Path(applibs_dir) / "android"
+        if android_dir.exists():
+            return False
+        android_dir.mkdir(parents=True, exist_ok=True)
+        (android_dir / "__init__.py").write_text(
+            '"""Pure-Python android compatibility package generated by pureapk."""\n'
+            'api_version = 29\n'
+            'try:\n'
+            '    from jnius import autoclass\n'
+            '    PythonActivity = autoclass("org.kivy.android.PythonActivity")\n'
+            '    _init_act = getattr(PythonActivity, "mActivity", None)\n'
+            '    if _init_act is not None:\n'
+            '        globals()["mActivity"] = _init_act\n'
+            '        globals()["activity"] = _init_act\n'
+            'except Exception:\n'
+            '    PythonActivity = None\n'
+            'try:\n'
+            '    from jnius import autoclass\n'
+            '    api_version = int(autoclass("android.os.Build$VERSION").SDK_INT)\n'
+            'except Exception:\n'
+            '    api_version = 29\n'
+            '\n'
+            'def remove_presplash(*args, **kwargs):\n'
+            '    pass\n'
+            '\n'
+            'def run_on_ui_thread(func):\n'
+            '    try:\n'
+            '        from .runnable import run_on_ui_thread as _rt\n'
+            '        return _rt(func)\n'
+            '    except Exception:\n'
+            '        return func\n'
+            '\n'
+            'def __getattr__(name):\n'
+            '    if name in ("mActivity", "activity"):\n'
+            '        try:\n'
+            '            from jnius import autoclass\n'
+            '            act = getattr(autoclass("org.kivy.android.PythonActivity"), "mActivity", None)\n'
+            '            if act is not None:\n'
+            '                globals()["mActivity"] = act\n'
+            '                globals()["activity"] = act\n'
+            '            return act\n'
+            '        except Exception:\n'
+            '            return None\n'
+            '    raise AttributeError(name)\n',
+            encoding="utf-8",
+        )
+        (android_dir / "runnable.py").write_text(
+            '"""Android UI thread runner shim via PyJNIus."""\n'
+            'try:\n'
+            '    from jnius import PythonJavaClass, autoclass, java_method\n'
+            '    PythonActivity = autoclass("org.kivy.android.PythonActivity")\n'
+            '    _HAS_JNIUS = True\n'
+            'except Exception:\n'
+            '    _HAS_JNIUS = False\n'
+            '\n'
+            'if _HAS_JNIUS:\n'
+            '    class _Runnable(PythonJavaClass):\n'
+            '        __javacontext__ = "app"\n'
+            '        __javainterfaces__ = ["java/lang/Runnable"]\n'
+            '        def __init__(self, func, args, kwargs):\n'
+            '            super().__init__()\n'
+            '            self.func, self.args, self.kwargs = func, args, kwargs\n'
+            '        @java_method("()V")\n'
+            '        def run(self):\n'
+            '            self.func(*self.args, **self.kwargs)\n'
+            '    def run_on_ui_thread(func):\n'
+            '        def wrapper(*args, **kwargs):\n'
+            '            act = getattr(PythonActivity, "mActivity", None)\n'
+            '            if act is not None:\n'
+            '                act.runOnUiThread(_Runnable(func, args, kwargs))\n'
+            '            else:\n'
+            '                func(*args, **kwargs)\n'
+            '        return wrapper\n'
+            'else:\n'
+            '    def run_on_ui_thread(func):\n'
+            '        return func\n',
+            encoding="utf-8",
+        )
+        (android_dir / "activity.py").write_text(
+            '"""Android Activity lifecycle helper shim."""\n'
+            '_callbacks = {}\n'
+            'def bind(**kwargs):\n'
+            '    for k, fn in kwargs.items():\n'
+            '        _callbacks.setdefault(k, []).append(fn)\n'
+            'def unbind(**kwargs):\n'
+            '    for k, fn in kwargs.items():\n'
+            '        if k in _callbacks and fn in _callbacks[k]:\n'
+            '            _callbacks[k].remove(fn)\n',
+            encoding="utf-8",
+        )
+        (android_dir / "permissions.py").write_text(
+            '"""Android runtime permissions shim via PyJNIus."""\n'
+            'from typing import Callable, List, Optional\n'
+            'try:\n'
+            '    from jnius import PythonJavaClass, autoclass, java_method\n'
+            '    PythonActivity = autoclass("org.kivy.android.PythonActivity")\n'
+            '    PackageManager = autoclass("android.content.pm.PackageManager")\n'
+            '    _HAS_JNIUS = True\n'
+            'except Exception:\n'
+            '    _HAS_JNIUS = False\n'
+            '\n'
+            'class Permission:\n'
+            '    CAMERA = "android.permission.CAMERA"\n'
+            '    READ_EXTERNAL_STORAGE = "android.permission.READ_EXTERNAL_STORAGE"\n'
+            '    WRITE_EXTERNAL_STORAGE = "android.permission.WRITE_EXTERNAL_STORAGE"\n'
+            '    MANAGE_EXTERNAL_STORAGE = "android.permission.MANAGE_EXTERNAL_STORAGE"\n'
+            '    RECORD_AUDIO = "android.permission.RECORD_AUDIO"\n'
+            '    ACCESS_FINE_LOCATION = "android.permission.ACCESS_FINE_LOCATION"\n'
+            '    ACCESS_COARSE_LOCATION = "android.permission.ACCESS_COARSE_LOCATION"\n'
+            '\n'
+            'def check_permission(permission: str) -> bool:\n'
+            '    if not _HAS_JNIUS:\n'
+            '        return True\n'
+            '    try:\n'
+            '        act = getattr(PythonActivity, "mActivity", None)\n'
+            '        if not act:\n'
+            '            return False\n'
+            '        return act.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED\n'
+            '    except Exception:\n'
+            '        return False\n'
+            '\n'
+            '_active_callbacks = []\n'
+            '\n'
+            'def request_permissions(permissions: List[str], callback: Optional[Callable[[List[str], List[bool]], None]] = None) -> None:\n'
+            '    if not _HAS_JNIUS:\n'
+            '        if callback:\n'
+            '            callback(permissions, [True] * len(permissions))\n'
+            '        return\n'
+            '    act = getattr(PythonActivity, "mActivity", None)\n'
+            '    if not act:\n'
+            '        if callback:\n'
+            '            callback(permissions, [False] * len(permissions))\n'
+            '        return\n'
+            '    missing = [p for p in permissions if not check_permission(p)]\n'
+            '    if not missing:\n'
+            '        if callback:\n'
+            '            callback(permissions, [True] * len(permissions))\n'
+            '        return\n'
+            '    class _Cb(PythonJavaClass):\n'
+            '        __javacontext__ = "app"\n'
+            '        __javainterfaces__ = ["org/kivy/android/PythonActivity$PermissionsCallback"]\n'
+            '        def __init__(self, fn):\n'
+            '            super().__init__()\n'
+            '            self.fn = fn\n'
+            '        @java_method("(I[Ljava/lang/String;[I)V")\n'
+            '        def onRequestPermissionsResult(self, code, perms, grants):\n'
+            '            if self.fn:\n'
+            '                self.fn(list(perms), [g == PackageManager.PERMISSION_GRANTED for g in grants])\n'
+            '    try:\n'
+            '        inst = _Cb(callback)\n'
+            '        _active_callbacks.append(inst)\n'
+            '        if hasattr(act, "addPermissionsCallback"):\n'
+            '            act.addPermissionsCallback(inst)\n'
+            '        elif hasattr(PythonActivity, "addPermissionsCallback"):\n'
+            '            PythonActivity.addPermissionsCallback(inst)\n'
+            '    except Exception:\n'
+            '        pass\n'
+            '    act.requestPermissions(missing, 1001)\n',
+            encoding="utf-8",
+        )
+        return True
+
+    @staticmethod
+    def bundle_packages(
+        applibs_dir: Union[str, Path],
+        packages: Sequence[str],
+        site_packages: Optional[Union[str, Path]] = None,
+        patch_android_compat: bool = True,
+        strip_host_binaries: bool = True,
+    ) -> Dict[str, Any]:
+        """Bundles installed pure-Python packages/modules into `_applibs` with Android compat patches."""
+        import importlib.util as _iu
+        import shutil as _shutil
+
+        dst = Path(applibs_dir)
+        dst.mkdir(parents=True, exist_ok=True)
+        sp = KivyAppHelper._find_site_packages(site_packages)
+        bundled: List[str] = []
+        missing: List[str] = []
+        stripped = 0
+
+        ignore_globs = ["__pycache__", "*.pyc", "*.dist-info", "*.egg-info"]
+        if strip_host_binaries:
+            ignore_globs.extend(["*.pyd", "*.dll", "*.exe", "*.dylib"])
+        ignore_fn = _shutil.ignore_patterns(*ignore_globs)
+
+        for raw_name in packages:
+            pkg_name = raw_name.strip().replace("-", "_")
+            if not pkg_name:
+                continue
+            pkg_dir = (sp / pkg_name) if sp else None
+            mod_file = (sp / f"{pkg_name}.py") if sp else None
+            if (pkg_dir is None or not pkg_dir.is_dir()) and (mod_file is None or not mod_file.is_file()):
+                spec = _iu.find_spec(pkg_name)
+                if spec and spec.origin:
+                    origin_p = Path(spec.origin)
+                    if origin_p.name == "__init__.py":
+                        pkg_dir = origin_p.parent
+                    elif origin_p.suffix == ".py":
+                        mod_file = origin_p
+
+            if pkg_dir is not None and pkg_dir.is_dir():
+                _shutil.copytree(pkg_dir, dst / pkg_name, dirs_exist_ok=True, ignore=ignore_fn)
+                bundled.append(pkg_name)
+            elif mod_file is not None and mod_file.is_file():
+                _shutil.copy2(mod_file, dst / f"{pkg_name}.py")
+                bundled.append(f"{pkg_name}.py")
+            else:
+                missing.append(pkg_name)
+
+        if strip_host_binaries:
+            for ext in ("*.pyd", "*.dll", "*.exe", "*.dylib"):
+                for f in dst.rglob(ext):
+                    try:
+                        f.unlink()
+                        stripped += 1
+                    except Exception:
+                        pass
+
+        patched = KivyAppHelper.apply_android_compat_patches(dst) if patch_android_compat else []
+        return {
+            "bundled": bundled,
+            "missing": missing,
+            "patched": patched,
+            "stripped_binaries": stripped,
+            "site_packages": str(sp) if sp else None,
+        }
+
+    @staticmethod
     def pack_app(
         source_dir: Union[str, Path],
         output_apk: Union[str, Path],
@@ -1131,21 +1657,33 @@ android.permissions = INTERNET
         alias: Optional[str] = None,
         runtime_apk: Optional[Union[str, Path]] = None,
         skeleton: bool = False,
+        *,
+        version_code: Optional[int] = None,
+        version_name: Optional[str] = None,
+        permissions: Optional[Sequence[str]] = None,
+        request_legacy_external_storage: Optional[bool] = None,
+        min_sdk: Optional[int] = None,
+        target_sdk: Optional[int] = None,
+        packages: Optional[Sequence[str]] = None,
+        seed_android_shim: bool = False,
+        site_packages: Optional[Union[str, Path]] = None,
     ) -> None:
         """Packs a Kivy project directory into a standard Android APK."""
         import re
+        import shutil as _shutil
+        import tempfile
         import zipfile
         from pureapk.builder import APKBuilder
-        from pureapk.manifest import AxmlEncoder
+        from pureapk.manifest import AxmlEncoder, normalize_permission
         from pureapk.stores import ReleaseHelper
 
-        src = Path(source_dir)
+        orig_src = Path(source_dir)
 
         # Auto-resolve prebuilt Kivy/Python runtime if project does not already contain lib/*.so
         if runtime_apk is None and not skeleton and os.environ.get("PUREAPK_SKELETON") != "1":
             has_local_so = False
-            if (src / "lib").is_dir():
-                for _, _, files_l in os.walk(src / "lib"):
+            if (orig_src / "lib").is_dir():
+                for _, _, files_l in os.walk(orig_src / "lib"):
                     if any(f.endswith(".so") for f in files_l):
                         has_local_so = True
                         break
@@ -1156,117 +1694,223 @@ android.permissions = INTERNET
                     if resolved_rt is not None:
                         runtime_apk = resolved_rt
 
-        spec_file = src / "buildozer.spec"
-        spec_title = None
-        spec_pkg = None
-        spec_orientation = "portrait"
-        if spec_file.exists():
-            try:
-                import configparser
-                cfg = configparser.ConfigParser()
-                cfg.read(str(spec_file), encoding="utf-8")
-                if "app" in cfg:
-                    spec_title = cfg["app"].get("title")
-                    p_name = cfg["app"].get("package.name")
-                    p_dom = cfg["app"].get("package.domain")
-                    if p_name and p_dom:
-                        spec_pkg = f"{p_dom}.{p_name}"
-                    elif p_name:
-                        spec_pkg = p_name
-                    spec_orientation = cfg["app"].get("orientation", "portrait")
-            except Exception:
-                pass
-
-        final_title = app_title or spec_title or "Kivy App"
-        final_pkg = package_name or spec_pkg or "org.kivy.app"
-        final_orient = orientation or spec_orientation or "portrait"
-
-        # Detect if project contains launcher icon resources
-        has_icon = False
-        res_dir = src / "res"
-        if res_dir.is_dir():
-            for _, _, files in os.walk(res_dir):
-                if any(f.startswith("ic_launcher") or f.endswith((".png", ".webp")) for f in files):
-                    has_icon = True
-                    break
-
-        builder = APKBuilder(
-            output_apk,
-            auto_axml=True,
-            auto_dex=True,
-            auto_resources=True,
-            sign=True,
-            compile_py=True,
-            keystore_path=keystore,
-            keystore_password=password,
-            key_alias=alias or ("release" if (release or keystore) else "androiddebugkey"),
-        )
-
-        manifest_path = src / "AndroidManifest.xml"
-        rt_manifest_bytes: Optional[bytes] = None
-        if runtime_apk:
-            rt_p = Path(runtime_apk)
-            if rt_p.is_dir() and (rt_p / "AndroidManifest.xml").is_file():
-                rt_manifest_bytes = (rt_p / "AndroidManifest.xml").read_bytes()
-            elif rt_p.is_file():
-                with zipfile.ZipFile(rt_p, "r") as zf:
-                    if "AndroidManifest.xml" in zf.namelist():
-                        rt_manifest_bytes = zf.read("AndroidManifest.xml")
-
-        if manifest_path.exists() or rt_manifest_bytes is not None:
-            ver_code: Optional[int] = None
-            ver_name: Optional[str] = None
-            xml_pkg: Optional[str] = None
-            xml_label: Optional[str] = None
-            xml_perms: List[str] = []
-            local_m = manifest_path.read_bytes() if manifest_path.exists() else b""
-            if local_m and not (len(local_m) >= 4 and local_m[:2] == b"\x03\x00"):
-                txt_m = local_m.decode("utf-8", errors="ignore")
-                m_vc = re.search(r'android:versionCode="(\d+)"', txt_m)
-                if m_vc:
-                    ver_code = int(m_vc.group(1))
-                m_vn = re.search(r'android:versionName="([^"]+)"', txt_m)
-                if m_vn:
-                    ver_name = m_vn.group(1)
-                m_pk = re.search(r'\bpackage="([^"]+)"', txt_m)
-                if m_pk:
-                    xml_pkg = m_pk.group(1)
-                m_lb = re.search(r'android:label="([^"@][^"]*)"', txt_m)
-                if m_lb:
-                    xml_label = m_lb.group(1)
-                xml_perms = re.findall(r'<uses-permission\s+[^>]*android:name="([^"]+)"', txt_m)
-
-            raw_m = rt_manifest_bytes if (rt_manifest_bytes is not None and len(rt_manifest_bytes) >= 4 and rt_manifest_bytes[:2] == b"\x03\x00") else local_m
-            if len(raw_m) >= 4 and raw_m[:2] == b"\x03\x00":
-                raw_m = AxmlEncoder.patch_binary_axml(
-                    raw_m,
-                    package_name=package_name or spec_pkg or xml_pkg,
-                    app_label=app_title or spec_title or xml_label,
-                    version_code=ver_code,
-                    version_name=ver_name,
-                    permissions=xml_perms,
-                )
-            builder.add_bytes("AndroidManifest.xml", raw_m)
-        else:
-            manifest_str = KivyAppHelper.generate_manifest_xml(
-                final_pkg,
-                final_title,
-                orientation=final_orient,
-                has_icon=has_icon,
+        # Stage into an isolated temp copy only when dependencies/shim need bundling without mutating orig_src
+        tmp_stage_ctx = None
+        src = orig_src
+        if packages or seed_android_shim:
+            tmp_stage_ctx = tempfile.TemporaryDirectory()
+            src = Path(tmp_stage_ctx.name) / "app_stage"
+            _shutil.copytree(
+                orig_src,
+                src,
+                dirs_exist_ok=True,
+                ignore=_shutil.ignore_patterns(".git", ".venv", "__pycache__", ".pytest_cache", "dist", "*.apk"),
             )
-            if release:
-                manifest_str = ReleaseHelper.sanitize_manifest_for_release(manifest_str)
-            builder.add_bytes("AndroidManifest.xml", manifest_str.encode("utf-8"))
+            applibs = src / "_applibs"
+            if seed_android_shim:
+                KivyAppHelper.ensure_android_shim(applibs)
+            if packages:
+                KivyAppHelper.bundle_packages(applibs, packages, site_packages=site_packages)
+        elif (orig_src / "_applibs").is_dir():
+            KivyAppHelper.apply_android_compat_patches(orig_src / "_applibs")
 
-        _pack_framework_project(
-            builder,
-            src,
-            channel=channel,
-            package_name=final_pkg,
-            app_title=final_title,
-            runtime_apk=runtime_apk,
-        )
-        builder.build()
+        try:
+            spec_file = src / "buildozer.spec"
+            spec_title = None
+            spec_pkg = None
+            spec_orientation = "portrait"
+            spec_ver = None
+            spec_min_sdk = None
+            spec_target_sdk = None
+            spec_perms: List[str] = []
+            if spec_file.exists():
+                try:
+                    import configparser
+                    cfg = configparser.ConfigParser()
+                    cfg.read(str(spec_file), encoding="utf-8")
+                    if "app" in cfg:
+                        sec = cfg["app"]
+                        spec_title = sec.get("title")
+                        p_name = sec.get("package.name")
+                        p_dom = sec.get("package.domain")
+                        if p_name and p_dom:
+                            spec_pkg = f"{p_dom}.{p_name}"
+                        elif p_name:
+                            spec_pkg = p_name
+                        spec_orientation = sec.get("orientation", "portrait")
+                        spec_ver = sec.get("version")
+                        raw_perms = sec.get("android.permissions", "")
+                        if raw_perms:
+                            spec_perms = [
+                                normalize_permission(p)
+                                for p in raw_perms.split(",")
+                                if p.strip()
+                            ]
+                        for k_min in ("android.minapi",):
+                            if sec.get(k_min) and sec.get(k_min).strip().isdigit():
+                                spec_min_sdk = int(sec.get(k_min).strip())
+                        for k_api in ("android.api", "android.sdk"):
+                            val_api = sec.get(k_api, "").strip()
+                            if val_api.isdigit():
+                                spec_target_sdk = int(val_api)
+                                break
+                except Exception:
+                    pass
+
+            final_title = app_title or spec_title or "Kivy App"
+            final_pkg = package_name or spec_pkg or "org.kivy.app"
+            final_orient = orientation or spec_orientation or "portrait"
+
+            # Detect if project contains launcher icon resources
+            has_icon = False
+            res_dir = src / "res"
+            if res_dir.is_dir():
+                for _, _, files in os.walk(res_dir):
+                    if any(f.startswith("ic_launcher") or f.endswith((".png", ".webp")) for f in files):
+                        has_icon = True
+                        break
+
+            builder = APKBuilder(
+                output_apk,
+                auto_axml=True,
+                auto_dex=True,
+                auto_resources=True,
+                sign=True,
+                compile_py=True,
+                keystore_path=keystore,
+                keystore_password=password,
+                key_alias=alias or ("release" if (release or keystore) else "androiddebugkey"),
+            )
+
+            manifest_path = src / "AndroidManifest.xml"
+            rt_manifest_bytes: Optional[bytes] = None
+            if runtime_apk:
+                rt_p = Path(runtime_apk)
+                if rt_p.is_dir() and (rt_p / "AndroidManifest.xml").is_file():
+                    rt_manifest_bytes = (rt_p / "AndroidManifest.xml").read_bytes()
+                elif rt_p.is_file():
+                    with zipfile.ZipFile(rt_p, "r") as zf:
+                        if "AndroidManifest.xml" in zf.namelist():
+                            rt_manifest_bytes = zf.read("AndroidManifest.xml")
+
+            if manifest_path.exists() or rt_manifest_bytes is not None:
+                xml_vc: Optional[int] = None
+                xml_vn: Optional[str] = None
+                xml_pkg: Optional[str] = None
+                xml_label: Optional[str] = None
+                xml_min_sdk: Optional[int] = None
+                xml_target_sdk: Optional[int] = None
+                xml_legacy: Optional[bool] = None
+                xml_perms: List[str] = []
+                local_m = manifest_path.read_bytes() if manifest_path.exists() else b""
+                local_is_binary = len(local_m) >= 4 and local_m[:2] == b"\x03\x00"
+                if local_m and not local_is_binary:
+                    txt_m = local_m.decode("utf-8", errors="ignore")
+                    m_vc = re.search(r'android:versionCode="(\d+)"', txt_m)
+                    if m_vc:
+                        xml_vc = int(m_vc.group(1))
+                    m_vn = re.search(r'android:versionName="([^"]+)"', txt_m)
+                    if m_vn:
+                        xml_vn = m_vn.group(1)
+                    m_pk = re.search(r'\bpackage="([^"]+)"', txt_m)
+                    if m_pk:
+                        xml_pkg = m_pk.group(1)
+                    m_lb = re.search(r'android:label="([^"@][^"]*)"', txt_m)
+                    if m_lb:
+                        xml_label = m_lb.group(1)
+                    m_min = re.search(r'android:minSdkVersion="(\d+)"', txt_m)
+                    if m_min:
+                        xml_min_sdk = int(m_min.group(1))
+                    m_tgt = re.search(r'android:targetSdkVersion="(\d+)"', txt_m)
+                    if m_tgt:
+                        xml_target_sdk = int(m_tgt.group(1))
+                    m_leg = re.search(r'android:requestLegacyExternalStorage="(true|false)"', txt_m, re.IGNORECASE)
+                    if m_leg:
+                        xml_legacy = (m_leg.group(1).lower() == "true")
+                    xml_perms = [
+                        normalize_permission(p)
+                        for p in re.findall(r'<uses-permission\s+[^>]*android:name="([^"]+)"', txt_m)
+                    ]
+
+                merged_perms: List[str] = []
+                for p in (*spec_perms, *xml_perms, *(normalize_permission(x) for x in (permissions or ()))):
+                    if p and p not in merged_perms:
+                        merged_perms.append(p)
+
+                eff_vc = version_code if version_code is not None else xml_vc
+                eff_vn = version_name or xml_vn or spec_ver
+                eff_min = min_sdk if min_sdk is not None else (xml_min_sdk if xml_min_sdk is not None else spec_min_sdk)
+                eff_tgt = target_sdk if target_sdk is not None else (xml_target_sdk if xml_target_sdk is not None else spec_target_sdk)
+                eff_legacy = (
+                    request_legacy_external_storage
+                    if request_legacy_external_storage is not None
+                    else xml_legacy
+                )
+
+                # Prefer explicit user binary manifest over runtime manifest template if provided
+                raw_m = (
+                    local_m
+                    if local_is_binary
+                    else (
+                        rt_manifest_bytes
+                        if (rt_manifest_bytes is not None and len(rt_manifest_bytes) >= 4 and rt_manifest_bytes[:2] == b"\x03\x00")
+                        else local_m
+                    )
+                )
+                if len(raw_m) >= 4 and raw_m[:2] == b"\x03\x00":
+                    raw_m = AxmlEncoder.patch_binary_axml(
+                        raw_m,
+                        package_name=package_name or spec_pkg or xml_pkg,
+                        app_label=app_title or spec_title or xml_label,
+                        version_code=eff_vc,
+                        version_name=eff_vn,
+                        permissions=merged_perms,
+                        min_sdk=eff_min,
+                        target_sdk=eff_tgt,
+                        request_legacy_external_storage=eff_legacy,
+                        orientation=orientation,
+                    )
+                builder.add_bytes("AndroidManifest.xml", raw_m)
+            else:
+                merged_perms = []
+                for p in (*spec_perms, *(normalize_permission(x) for x in (permissions or ()))):
+                    if p and p not in merged_perms:
+                        merged_perms.append(p)
+                manifest_str = KivyAppHelper.generate_manifest_xml(
+                    final_pkg,
+                    final_title,
+                    version_code=version_code if version_code is not None else 1,
+                    version_name=version_name or spec_ver or "0.1",
+                    orientation=final_orient,
+                    has_icon=has_icon,
+                )
+                if merged_perms:
+                    perm_xml = "\n    ".join(f'<uses-permission android:name="{p}" />' for p in merged_perms)
+                    manifest_str = manifest_str.replace(
+                        '<uses-permission android:name="android.permission.INTERNET" />',
+                        perm_xml,
+                    )
+                if request_legacy_external_storage:
+                    manifest_str = manifest_str.replace(
+                        'android:hardwareAccelerated="true">',
+                        'android:hardwareAccelerated="true"\n        android:requestLegacyExternalStorage="true">',
+                    )
+                if release:
+                    manifest_str = ReleaseHelper.sanitize_manifest_for_release(manifest_str)
+                builder.add_bytes("AndroidManifest.xml", manifest_str.encode("utf-8"))
+
+            _pack_framework_project(
+                builder,
+                src,
+                channel=channel,
+                package_name=final_pkg,
+                app_title=final_title,
+                runtime_apk=runtime_apk,
+            )
+            builder.build()
+        finally:
+            if tmp_stage_ctx is not None:
+                tmp_stage_ctx.cleanup()
 
 
 

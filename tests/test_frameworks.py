@@ -548,12 +548,14 @@ def test_android_shim_runnable_strong_ref_permissions_and_system_bars(
     # 2. Signed jint & system bars styling
     assert android_mod.to_jint(0x80000000) == -2147483648
     assert android_mod.to_jint(0xFF0A0D14) == -16118508
-    android_mod.set_system_bars_color(0xFF0A0D14)
+    android_mod.set_system_bars_color(0xFF0A0D14, nav_color=0xFF101624)
     assert len(queued_runners) == 1
     queued_runners.pop().run()  # type: ignore[attr-defined]
     assert ("addFlags", -2147483648) in window_calls
     assert ("statusBar", -16118508) in window_calls
+    assert ("navBar", -15722972) in window_calls
     assert ("vis", 0) in window_calls
+    assert android_mod.hide_presplash is android_mod.remove_presplash
 
     # 3. Permissions callback retained until onRequestPermissionsResult and discarded after
     perm_res: list[tuple[list[str], list[bool]]] = []
@@ -665,3 +667,183 @@ def test_pack_pygame_full_parity_and_binary_manifest(tmp_path: Path) -> None:
             assert "_applibs/android/runnable.py" in names
             assert "_ACTIVE_RUNNABLES" in tf.extractfile("_applibs/android/runnable.py").read().decode("utf-8")  # type: ignore[union-attr]
             assert "sitecustomize.py" in names
+
+
+def test_compile_py_bytecode_preserves_logical_dfile(tmp_path: Path) -> None:
+    import marshal
+    import subprocess
+    from pureapk.frameworks import _compile_py_bytecode, _find_python
+
+    src = tmp_path / "entry.py"
+    src_bytes = b"value = 123\n"
+    src.write_bytes(src_bytes)
+
+    pyc_host = _compile_py_bytecode(src, "main.py", target_version=None, source_bytes=src_bytes)
+    assert pyc_host is not None
+    assert marshal.loads(pyc_host[16:]).co_filename == "main.py"
+
+    py310 = _find_python("3.10")
+    if py310:
+        pyc_310 = _compile_py_bytecode(src, "main.py", target_version="3.10", source_bytes=src_bytes)
+        assert pyc_310 is not None
+        pyc_file = tmp_path / "entry_310.pyc"
+        pyc_file.write_bytes(pyc_310)
+        res = subprocess.run(
+            [py310, "-c", "import marshal, sys; print(marshal.loads(open(sys.argv[1], 'rb').read()[16:]).co_filename)", str(pyc_file)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert res.returncode == 0, res.stderr
+        assert res.stdout.strip() == "main.py"
+
+
+def test_inject_sitecustomize_ignores_docstring_comments() -> None:
+    from pureapk.frameworks import _inject_sitecustomize_into_main
+
+    doc_src = (
+        b'\xef\xbb\xbf"""App mentions sitecustomize in docs."""\n'
+        b"# sitecustomize comment\n"
+        b"print('hi')\n"
+    )
+    out = _inject_sitecustomize_into_main(doc_src).decode("utf-8")
+    assert not out.startswith("\ufeff")
+    assert "import sitecustomize as _psc" in out
+    compile(out, "main.py", "exec")
+
+
+def test_pyjnius_patch_isolates_immutable_javaclass(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+    from pureapk.frameworks import _PYJNIUS_PATCH_CODE
+
+    class _ImmutableExtMeta(type):
+        def __setattr__(cls, name: str, val: object) -> None:
+            raise TypeError(f"cannot set '{name}' attribute of immutable extension type")
+
+    class _FakeJavaClass(metaclass=_ImmutableExtMeta):
+        pass
+
+    class _FakeMetaJavaClass(type):
+        @classmethod
+        def resolve_class(cls, class_dict: dict) -> None:
+            class_dict["__cls_storage"] = {"resolved": True}
+
+    _FakeReflectClass = type("Class", (), {"__cls_storage": {"sentinel": 42}})
+
+    class _FakePythonJavaClass:
+        pass
+
+    fake_jnius = types.ModuleType("jnius")
+    fake_jj = types.ModuleType("jnius.jnius")
+    fake_jr = types.ModuleType("jnius.reflect")
+
+    fake_jj.MetaJavaClass = _FakeMetaJavaClass  # type: ignore[attr-defined]
+    fake_jj.JavaClass = _FakeJavaClass  # type: ignore[attr-defined]
+    fake_jr.Class = _FakeReflectClass  # type: ignore[attr-defined]
+    fake_jnius.PythonJavaClass = _FakePythonJavaClass  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "jnius", fake_jnius)
+    monkeypatch.setitem(sys.modules, "jnius.jnius", fake_jj)
+    monkeypatch.setitem(sys.modules, "jnius.reflect", fake_jr)
+
+    ns: dict[str, object] = {}
+    exec(_PYJNIUS_PATCH_CODE, ns)
+
+    assert getattr(_FakeReflectClass, "_JavaClass__cls_storage") == {"sentinel": 42}
+    assert getattr(_FakePythonJavaClass, "__javacontext__") == "app"
+
+
+def test_kivy_compat_shim_sets_positive_metrics_from_display_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import sys
+    import types
+    from pureapk.frameworks import _generate_sitecustomize_script
+
+    sc_text = _generate_sitecustomize_script().decode("utf-8")
+    assert sc_text.index("_pureapk_patch_pyjnius()") < sc_text.index("_pureapk_patch_kivy_compat()")
+    assert "KIVY_METRICS_DENSITY" in sc_text
+
+    # Simulate Android environment with DisplayMetrics returning densityDpi=480, density=3.0
+    fake_dm = types.SimpleNamespace(densityDpi=480, density=3.0)
+    fake_res = types.SimpleNamespace(getDisplayMetrics=lambda: fake_dm)
+    fake_res_cls = types.SimpleNamespace(getSystem=lambda: fake_res)
+    fake_jnius = types.ModuleType("jnius")
+    fake_jnius.autoclass = lambda name: fake_res_cls if name == "android.content.res.Resources" else object  # type: ignore[attr-defined]
+
+    monkeypatch.setenv("ANDROID_ARGUMENT", "/data/user/0/test/files/app")
+    monkeypatch.delenv("KIVY_DPI", raising=False)
+    monkeypatch.delenv("KIVY_METRICS_DENSITY", raising=False)
+    monkeypatch.delenv("KIVY_METRICS_FONTSCALE", raising=False)
+    monkeypatch.setitem(sys.modules, "jnius", fake_jnius)
+
+    from pureapk.frameworks import _KIVY_COMPAT_SHIM_CODE
+
+    ns: dict[str, object] = {}
+    exec(_KIVY_COMPAT_SHIM_CODE, ns)
+    assert os.environ["KIVY_DPI"] == "480.0"
+    assert os.environ["KIVY_METRICS_DENSITY"] == "3.0"
+    assert os.environ["KIVY_METRICS_FONTSCALE"] == "1.0"
+
+
+def test_pygame_shim_seeding_surface_draw_and_activity_resolution(tmp_path: Path) -> None:
+    import importlib
+    import sys
+    import tarfile
+    from pureapk._pygame_shim import _PYGAME_INIT_CODE, ensure_pygame_shim
+    from pureapk.dex import DexBuilder
+    from pureapk.frameworks import _resolve_runtime_launcher_activity
+
+    # 1. Generated pygame code must compile cleanly on Python syntax and run Surface/Rect/draw/events
+    compile(_PYGAME_INIT_CODE, "_applibs/pygame/__init__.py", "exec")
+    applibs = tmp_path / "_applibs"
+    assert ensure_pygame_shim(applibs) is True
+    assert (applibs / "pygame" / "__init__.py").is_file()
+
+    saved_pg = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "pygame" or k.startswith("pygame.")}
+    sys.path.insert(0, str(applibs))
+    try:
+        pg = importlib.import_module("pygame")
+        pg.init()
+        surf = pg.Surface((64, 48), pg.SRCALPHA)
+        surf.fill((10, 20, 30, 255))
+        pg.draw.rect(surf, (255, 0, 0), pg.Rect(4, 4, 16, 16))
+        pg.draw.circle(surf, (0, 255, 0), (40, 24), 8)
+        assert surf.get_at((6, 6))[:3] == (255, 0, 0)
+        assert surf.get_at((40, 24))[:3] == (0, 255, 0)
+        assert pg.Rect(0, 0, 10, 10).colliderect(pg.Rect(5, 5, 10, 10)) is True
+        pg.event.post(pg.Event(pg.MOUSEBUTTONDOWN, pos=(12, 14), button=1))
+        evs = pg.event.get(pg.MOUSEBUTTONDOWN)
+        assert len(evs) == 1 and evs[0].pos == (12, 14)
+        v = pg.math.Vector2(3, 4)
+        assert round(v.length(), 4) == 5.0
+    finally:
+        sys.path.remove(str(applibs))
+        for k in list(sys.modules):
+            if k == "pygame" or k.startswith("pygame."):
+                sys.modules.pop(k, None)
+        sys.modules.update(saved_pg)
+
+    # 2. Packaging Pygame against Kivy runtime APK without native pygame auto-seeds _applibs/pygame
+    #    and resolves PythonActivity when runtime DEX lacks PythonSDLActivity
+    rt_dir = tmp_path / "kivy_rt_no_pg"
+    (rt_dir / "lib" / "arm64-v8a").mkdir(parents=True)
+    (rt_dir / "lib" / "arm64-v8a" / "libpython3.10.so").write_bytes(b"\x7fELF_PY310")
+    (rt_dir / "classes.dex").write_bytes(
+        DexBuilder.generate_bootstrap_dex(activity_classes=["org.kivy.android.PythonActivity"])
+    )
+    assert _resolve_runtime_launcher_activity(rt_dir) == "org.kivy.android.PythonActivity"
+
+    proj = tmp_path / "pg_on_kivy_rt"
+    PygameAppHelper.init_project(proj, title="RetroBall")
+    out_apk = tmp_path / "retro_ball.apk"
+    PygameAppHelper.pack_app(proj, out_apk, package_name="com.test.retroball", runtime_apk=rt_dir)
+
+    with APK(out_apk) as apk:
+        assert "org.kivy.android.PythonActivity" in apk.activities
+        assert apk.verify()["launcher_activity_present"] is True
+        with tarfile.open(fileobj=io.BytesIO(apk.read("assets/private.tar")), mode="r:*") as tf:
+            names = set(tf.getnames())
+            assert "_applibs/pygame/__init__.py" in names
+            assert "sitecustomize.py" in names
+

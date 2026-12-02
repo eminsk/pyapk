@@ -304,9 +304,13 @@ def _compile_py_bytecode(
                     [
                         py_bin,
                         "-c",
-                        "import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)",
+                        (
+                            "import py_compile, sys; "
+                            "py_compile.compile(sys.argv[1], cfile=sys.argv[2], dfile=sys.argv[3], doraise=True)"
+                        ),
                         str(src_path),
                         tmp_path,
+                        filename,
                     ],
                     capture_output=True,
                     timeout=10,
@@ -448,13 +452,17 @@ _EXCEPTIONGROUP_SHIM_CODE = _make_exceptiongroup_shim_code()
 def _inject_sitecustomize_into_main(main_bytes: bytes) -> bytes:
     """Ensures packaged main.py imports sitecustomize (p4a libmain.so starts before chdir)."""
     import ast
-    text = main_bytes.decode("utf-8", errors="replace")
-    if "sitecustomize" in text:
-        return main_bytes
+    text = main_bytes.decode("utf-8-sig", errors="replace")
     try:
         tree = ast.parse(text)
     except SyntaxError:
         return main_bytes
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(alias.name == "sitecustomize" for alias in node.names):
+            return main_bytes
+        if isinstance(node, ast.ImportFrom) and node.module == "sitecustomize":
+            return main_bytes
 
     insert_after_line = 0
     for idx, stmt in enumerate(tree.body):
@@ -488,11 +496,28 @@ def _inject_sitecustomize_into_main(main_bytes: bytes) -> bytes:
     new_lines = lines[:insert_after_line] + [snippet] + lines[insert_after_line:]
     return "".join(new_lines).encode("utf-8")
 
-_KIVY_COMPAT_SHIM_CODE = '''# Kivy runtime compatibility helpers (Kivy 2.2.x runtime + KivyMD 2.0 graphics aliases)
+_KIVY_COMPAT_SHIM_CODE = '''# Kivy runtime compatibility helpers (Kivy 2.2.x Android DisplayMetrics + graphics aliases)
 def _pureapk_patch_kivy_compat():
     import os as _os
     if not (_os.environ.get("ANDROID_PRIVATE") or _os.environ.get("ANDROID_ARGUMENT")):
         return
+    # Avoid negative/zero Hardware.metrics.scaledDensity bugs on Android 10+ by reading DisplayMetrics early
+    if "KIVY_DPI" not in _os.environ or "KIVY_METRICS_DENSITY" not in _os.environ:
+        _dpi_val, _dens_val = 320.0, 2.0
+        try:
+            from jnius import autoclass as _autoclass
+            _dm = _autoclass("android.content.res.Resources").getSystem().getDisplayMetrics()
+            _raw_dpi = float(_dm.densityDpi)
+            _raw_dens = float(_dm.density)
+            if 120.0 <= _raw_dpi <= 640.0:
+                _dpi_val = _raw_dpi
+            if 0.75 <= _raw_dens <= 4.5:
+                _dens_val = _raw_dens
+        except Exception:
+            pass
+        _os.environ.setdefault("KIVY_DPI", str(_dpi_val))
+        _os.environ.setdefault("KIVY_METRICS_DENSITY", str(_dens_val))
+        _os.environ.setdefault("KIVY_METRICS_FONTSCALE", "1.0")
     try:
         import kivy as _kivy
         _orig_req = getattr(_kivy, "require", None)
@@ -538,7 +563,10 @@ def _pureapk_patch_pyjnius():
     try:
         import jnius
         import jnius.jnius as _jj
+    except Exception:
+        return
 
+    try:
         orig_resolve = getattr(_jj.MetaJavaClass, "resolve_class", None)
         if orig_resolve and not getattr(orig_resolve, "_pureapk_patched", False):
             @classmethod
@@ -550,7 +578,10 @@ def _pureapk_patch_pyjnius():
                     classDict["_Class__cls_storage"] = st
             _patched_resolve.__func__._pureapk_patched = True  # type: ignore[attr-defined]
             _jj.MetaJavaClass.resolve_class = _patched_resolve
+    except Exception:
+        pass
 
+    try:
         orig_new = getattr(_jj.MetaJavaClass, "__new__", None)
         if orig_new and not getattr(orig_new, "_pureapk_patched", False):
             def _patched_new(meta, classname, bases, classDict, classparams=(True, True)):
@@ -570,7 +601,11 @@ def _pureapk_patch_pyjnius():
                 return tp
             _patched_new._pureapk_patched = True  # type: ignore[attr-defined]
             _jj.MetaJavaClass.__new__ = _patched_new
+    except Exception:
+        pass
 
+    # Cython cdef JavaClass may forbid attribute mutation (TypeError); keep isolated so reflect patch always runs
+    try:
         if hasattr(_jj, "JavaClass"):
             orig_getattr = getattr(_jj.JavaClass, "__getattr__", None)
             if not getattr(orig_getattr, "_pureapk_patched", False):
@@ -585,26 +620,27 @@ def _pureapk_patch_pyjnius():
                     raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
                 _safe_getattr._pureapk_patched = True  # type: ignore[attr-defined]
                 _jj.JavaClass.__getattr__ = _safe_getattr
+    except Exception:
+        pass
 
-        try:
-            import jnius.reflect as _jr
-            for mod in (_jr, jnius, _jj):
-                for _k, obj in list(vars(mod).items()):
-                    if hasattr(obj, "__cls_storage"):
-                        st = getattr(obj, "__cls_storage")
-                        for attr in ("_JavaClass__cls_storage", "_Class__cls_storage", f"_{getattr(obj, '__name__', '')}__cls_storage"):
-                            try:
-                                setattr(obj, attr, st)
-                            except Exception:
-                                pass
-        except Exception:
-            pass
+    try:
+        import jnius.reflect as _jr
+        for mod in (_jr, jnius, _jj):
+            for _k, obj in list(vars(mod).items()):
+                if hasattr(obj, "__cls_storage"):
+                    st = getattr(obj, "__cls_storage")
+                    obj_name = getattr(obj, "__name__", "")
+                    for attr in ("_JavaClass__cls_storage", "_Class__cls_storage", f"_{obj_name}__cls_storage"):
+                        try:
+                            setattr(obj, attr, st)
+                        except Exception:
+                            pass
+    except Exception:
+        pass
 
+    try:
         if hasattr(jnius, "PythonJavaClass"):
-            try:
-                setattr(jnius.PythonJavaClass, "__javacontext__", "app")
-            except Exception:
-                pass
+            setattr(jnius.PythonJavaClass, "__javacontext__", "app")
     except Exception:
         pass
 
@@ -629,17 +665,17 @@ def _generate_sitecustomize_script(user_script: Optional[bytes] = None) -> bytes
             )
         if "_pureapk_install_exceptiongroup_shim" not in user_str and "exceptiongroup" not in user_str:
             header_parts.append(_EXCEPTIONGROUP_SHIM_CODE.strip())
-        if "_pureapk_patch_kivy_compat" not in user_str and "SmoothRoundedRectangle" not in user_str:
-            header_parts.append(_KIVY_COMPAT_SHIM_CODE.strip())
         if "_patch_pyjnius" not in user_str and "_pureapk_patch_pyjnius" not in user_str and "cls_storage" not in user_str:
             header_parts.append(_PYJNIUS_PATCH_CODE.strip())
+        if "_pureapk_patch_kivy_compat" not in user_str and "SmoothRoundedRectangle" not in user_str:
+            header_parts.append(_KIVY_COMPAT_SHIM_CODE.strip())
         if header_parts:
             return ("\n\n".join(header_parts) + "\n\n# --- User custom sitecustomize.py ---\n").encode("utf-8") + user_script
         return user_script
 
     bootstrap = (
         '''# -*- coding: utf-8 -*-
-"""pureapk runtime bootstrap: sys.path, Python 3.10 shims, Kivy compat, and PyJNIus fixes."""
+"""pureapk runtime bootstrap: sys.path, Python 3.10 shims, PyJNIus fixes, and Kivy compat."""
 import os
 import sys
 
@@ -654,9 +690,9 @@ for _sub in ("_applibs", "src", "packages"):
 '''
         + _EXCEPTIONGROUP_SHIM_CODE
         + "\n\n"
-        + _KIVY_COMPAT_SHIM_CODE
-        + "\n\n"
         + _PYJNIUS_PATCH_CODE
+        + "\n\n"
+        + _KIVY_COMPAT_SHIM_CODE
     ).encode("utf-8")
     return bootstrap
 
@@ -1050,6 +1086,31 @@ def _runtime_contains_pygame(runtime_apk: Union[str, Path]) -> bool:
     return False
 
 
+def _resolve_runtime_launcher_activity(runtime_apk: Union[str, Path]) -> Optional[str]:
+    """Inspects runtime classes*.dex to select the actual Android launcher activity class."""
+    import zipfile
+    from pureapk.dex import DexBuilder
+
+    rt_p = Path(runtime_apk)
+    dex_classes: set[str] = set()
+    try:
+        if rt_p.is_dir():
+            for p in rt_p.glob("classes*.dex"):
+                dex_classes.update(DexBuilder.extract_class_names(p.read_bytes()))
+        elif rt_p.is_file():
+            with zipfile.ZipFile(rt_p, "r") as zf:
+                for n in zf.namelist():
+                    if "/" not in n and n.startswith("classes") and n.endswith(".dex"):
+                        dex_classes.update(DexBuilder.extract_class_names(zf.read(n)))
+    except Exception:
+        return None
+    if "org.renpy.android.PythonSDLActivity" in dex_classes:
+        return "org.renpy.android.PythonSDLActivity"
+    if "org.kivy.android.PythonActivity" in dex_classes:
+        return "org.kivy.android.PythonActivity"
+    return None
+
+
 def _pack_mobile_python_app(
     source_dir: Union[str, Path],
     output_apk: Union[str, Path],
@@ -1107,26 +1168,27 @@ def _pack_mobile_python_app(
                 if resolved_rt is not None:
                     runtime_apk = resolved_rt
 
-    # Warn if packaging Pygame with a generic runtime lacking pygame native libs / modules
-    if (
+    # Auto-seed SDL2/Kivy-backed pure-Python pygame shim when runtime lacks native pygame
+    has_pkg_pygame = any(p.strip().lower().replace("-", "_").startswith("pygame") for p in (packages or ()))
+    has_local_pygame = (orig_src / "pygame").is_dir() or (orig_src / "_applibs" / "pygame").is_dir()
+    needs_pygame_shim = (
         framework_name == "pygame"
         and runtime_apk is not None
         and not skeleton
-        and os.environ.get("PYTEST_CURRENT_TEST") is None
-    ):
-        has_pkg_pygame = any(p.strip().lower().replace("-", "_").startswith("pygame") for p in (packages or ()))
-        has_local_pygame = (orig_src / "pygame").is_dir() or (orig_src / "_applibs" / "pygame").is_dir()
-        if not has_pkg_pygame and not has_local_pygame and not _runtime_contains_pygame(runtime_apk):
-            print(
-                "WARNING: Selected runtime APK appears to contain Kivy/SDL2 without native 'pygame' extensions.\n"
-                "  Pass '--runtime-apk <pygame_base.apk>' (or set PUREAPK_PYGAME_RUNTIME_APK) if your app imports native 'pygame'.",
-                file=_sys.stderr,
-            )
+        and not has_pkg_pygame
+        and not has_local_pygame
+        and not _runtime_contains_pygame(runtime_apk)
+    )
+    if needs_pygame_shim and os.environ.get("PYTEST_CURRENT_TEST") is None:
+        print(
+            "INFO: Runtime APK has Kivy/SDL2 without native 'pygame'; seeding pureapk SDL2/Kivy pygame compatibility shim.",
+            file=_sys.stderr,
+        )
 
     # Stage into an isolated temp copy only when dependencies/shim need bundling without mutating orig_src
     tmp_stage_ctx = None
     src = orig_src
-    if packages or seed_android_shim:
+    if packages or seed_android_shim or needs_pygame_shim:
         tmp_stage_ctx = tempfile.TemporaryDirectory()
         src = Path(tmp_stage_ctx.name) / "app_stage"
         _shutil.copytree(
@@ -1149,6 +1211,10 @@ def _pack_mobile_python_app(
         applibs = src / "_applibs"
         if seed_android_shim:
             KivyAppHelper.ensure_android_shim(applibs)
+        if needs_pygame_shim:
+            from pureapk._pygame_shim import ensure_pygame_shim
+
+            ensure_pygame_shim(applibs)
         if packages:
             KivyAppHelper.bundle_packages(applibs, packages, site_packages=site_packages)
     elif (orig_src / "_applibs").is_dir():
@@ -1348,6 +1414,13 @@ def _pack_mobile_python_app(
                 )
             if release:
                 manifest_str = ReleaseHelper.sanitize_manifest_for_release(manifest_str)
+            if runtime_apk and framework_name == "pygame":
+                rt_act = _resolve_runtime_launcher_activity(runtime_apk)
+                if rt_act == "org.kivy.android.PythonActivity":
+                    manifest_str = manifest_str.replace(
+                        "org.renpy.android.PythonSDLActivity",
+                        "org.kivy.android.PythonActivity",
+                    )
             builder.add_bytes("AndroidManifest.xml", manifest_str.encode("utf-8"))
 
         _pack_framework_project(
@@ -1774,6 +1847,8 @@ android.permissions = INTERNET
             'def remove_presplash(*args, **kwargs):\n'
             '    pass\n'
             '\n'
+            'hide_presplash = remove_presplash\n'
+            '\n'
             'def run_on_ui_thread(func):\n'
             '    try:\n'
             '        from .runnable import run_on_ui_thread as _rt\n'
@@ -1781,7 +1856,7 @@ android.permissions = INTERNET
             '    except Exception:\n'
             '        return func\n'
             '\n'
-            'def set_system_bars_color(argb_color=0xFF0A0D14, light_status=False, light_nav=False):\n'
+            'def set_system_bars_color(argb_color=0xFF0A0D14, light_status=False, light_nav=False, nav_color=None):\n'
             '    """Safely themes Android status and navigation bar colors on UI thread."""\n'
             '    def _apply():\n'
             '        try:\n'
@@ -1792,9 +1867,8 @@ android.permissions = INTERNET
             '                return\n'
             '            win.clearFlags(to_jint(0x04000000))\n'
             '            win.addFlags(to_jint(0x80000000))\n'
-            '            jcol = to_jint(argb_color)\n'
-            '            win.setStatusBarColor(jcol)\n'
-            '            win.setNavigationBarColor(jcol)\n'
+            '            win.setStatusBarColor(to_jint(argb_color))\n'
+            '            win.setNavigationBarColor(to_jint(argb_color if nav_color is None else nav_color))\n'
             '            decor = win.getDecorView()\n'
             '            if decor:\n'
             '                vis = int(decor.getSystemUiVisibility()) & ~0x2010\n'
@@ -2111,9 +2185,13 @@ class PygameAppHelper:
 
     """Helper utilities and template generators for Pygame Android applications."""
 
-
-
     __slots__ = ()
+
+    @staticmethod
+    def ensure_pygame_shim(applibs_dir: Union[str, Path]) -> bool:
+        from pureapk._pygame_shim import ensure_pygame_shim as _seed_pg
+
+        return _seed_pg(Path(applibs_dir))
 
 
 

@@ -1771,7 +1771,7 @@ wheels = [
 
 [[package]]
 name = "pureapk"
-version = "1.15.0"
+version = "1.15.2"
 source = { editable = "." }
 
 [package.optional-dependencies]
@@ -1783,7 +1783,7 @@ all = [
     { name = "pygame-ce", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.9'" },
     { name = "pygame-ce", version = "2.5.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.9.*'" },
     { name = "pygame-ce", version = "2.5.8", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.10'" },
-    { name = "toga", version = "0.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.9' and sys_platform == 'linux') or (python_full_version < '3.9' and 'freebsd' in sys_platform)" },
+    { name = "toga", version = "0.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.9' and (sys_platform == 'linux' or 'freebsd' in sys_platform)" },
     { name = "toga", version = "0.4.7", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.9' and sys_platform != 'linux' and 'freebsd' not in sys_platform" },
     { name = "toga", version = "0.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.9.*'" },
     { name = "toga", version = "0.5.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.10.*'" },
@@ -1810,7 +1810,7 @@ pygame = [
     { name = "pygame-ce", version = "2.5.8", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.10'" },
 ]
 toga = [
-    { name = "toga", version = "0.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.9' and sys_platform == 'linux') or (python_full_version < '3.9' and 'freebsd' in sys_platform)" },
+    { name = "toga", version = "0.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.9' and (sys_platform == 'linux' or 'freebsd' in sys_platform)" },
     { name = "toga", version = "0.4.7", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.9' and sys_platform != 'linux' and 'freebsd' not in sys_platform" },
     { name = "toga", version = "0.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.9.*'" },
     { name = "toga", version = "0.5.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.10.*'" },

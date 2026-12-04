@@ -889,3 +889,86 @@ def test_sitecustomize_sets_orientation_noflag_and_certifi(monkeypatch: pytest.M
     assert os.environ["KIVY_ORIENTATION"] == "Portrait"
     assert os.environ["SDL_HINT_ORIENTATION"] == "Portrait"
 
+
+def test_pack_kivy_preserves_cleartext_soft_input_and_queries(tmp_path: Path) -> None:
+    proj = tmp_path / "app_proj"
+    rt = tmp_path / "rt"
+    (rt / "lib" / "arm64-v8a").mkdir(parents=True)
+    (rt / "lib" / "arm64-v8a" / "libpython3.10.so").write_bytes(b"\x7fELF")
+    from pureapk.dex import DexBuilder
+    from pureapk.manifest import AxmlEncoder
+
+    (rt / "classes.dex").write_bytes(DexBuilder.generate_bootstrap_dex())
+    (rt / "AndroidManifest.xml").write_bytes(
+        AxmlEncoder.encode(
+            KivyAppHelper.generate_manifest_xml("org.test.rt", "RT", version_code=1, version_name="1.0")
+        )
+    )
+
+    proj.mkdir()
+    (proj / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (proj / "AndroidManifest.xml").write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.demo.media"
+    android:versionCode="7"
+    android:versionName="2.1.0">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <queries>
+        <package android:name="is.xyz.mpv" />
+        <package android:name="org.videolan.vlc" />
+    </queries>
+    <application
+        android:label="Demo Media"
+        android:usesCleartextTraffic="true"
+        android:requestLegacyExternalStorage="true">
+        <activity
+            android:name="org.kivy.android.PythonActivity"
+            android:windowSoftInputMode="adjustResize" />
+    </application>
+</manifest>
+""",
+        encoding="utf-8",
+    )
+    out_apk = tmp_path / "demo_media.apk"
+    KivyAppHelper.pack_app(
+        proj,
+        out_apk,
+        package_name="com.demo.media",
+        app_title="Demo Media",
+        runtime_apk=rt,
+    )
+    with APK(out_apk) as apk:
+        xml_txt = apk.manifest._root.to_xml_string()
+        assert 'package="com.demo.media"' in xml_txt
+        assert 'android:versionCode="7"' in xml_txt
+        assert 'usesCleartextTraffic="true"' in xml_txt
+        assert 'is.xyz.mpv' in xml_txt
+        assert 'org.videolan.vlc' in xml_txt
+        assert 'windowSoftInputMode' in xml_txt
+
+
+def test_patch_binary_axml_preserves_existing_queries_during_rename() -> None:
+    from pureapk.manifest import AndroidManifest, AxmlEncoder
+
+    xml_in = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.old.rt"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <queries>
+        <package android:name="org.old.rt.player" />
+    </queries>
+    <application android:label="RT">
+        <activity android:name="org.old.rt.MainActivity" />
+    </application>
+</manifest>
+"""
+    raw = AxmlEncoder.encode(xml_in)
+    patched = AxmlEncoder.patch_binary_axml(raw, package_name="com.new.app")
+    xml_out = AndroidManifest(patched).xml_string
+    assert 'package="com.new.app"' in xml_out
+    assert 'android:name="com.new.app.MainActivity"' in xml_out
+    assert 'android:name="org.old.rt.player"' in xml_out
+
+

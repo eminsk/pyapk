@@ -1281,6 +1281,9 @@ class AxmlEncoder:
         target_sdk: Optional[int] = None,
         request_legacy_external_storage: Optional[bool] = None,
         orientation: Optional[str] = None,
+        uses_cleartext_traffic: Optional[bool] = None,
+        window_soft_input_mode: Optional[str] = None,
+        queries_packages: Optional[Sequence[str]] = None,
     ) -> Optional[bytes]:
         """Decode binary AXML to XML, mutate attributes/tags cleanly, and re-encode to binary AXML."""
         manifest = AndroidManifest(axml_bytes)
@@ -1327,6 +1330,25 @@ class AxmlEncoder:
                     root.insert(app_index, perm_el)
                     app_index += 1
 
+        if queries_packages:
+            queries_el = root.find("queries")
+            if queries_el is None:
+                queries_el = ET.Element("queries")
+                app_index = next(
+                    (idx for idx, ch in enumerate(list(root)) if ch.tag == "application"),
+                    len(list(root)),
+                )
+                root.insert(app_index, queries_el)
+            existing_q = {
+                el.attrib.get(_a("name")) or el.attrib.get("name")
+                for el in queries_el.findall("package")
+            }
+            for q_pkg in queries_packages:
+                q_clean = q_pkg.strip()
+                if q_clean and q_clean not in existing_q:
+                    existing_q.add(q_clean)
+                    queries_el.append(ET.Element("package", {_a("name"): q_clean}))
+
         app_elem = root.find("application")
         if app_elem is not None:
             if app_label:
@@ -1337,8 +1359,41 @@ class AxmlEncoder:
                 app_elem.attrib[_a("requestLegacyExternalStorage")] = (
                     "true" if request_legacy_external_storage else "false"
                 )
+            if uses_cleartext_traffic is not None:
+                app_elem.attrib[_a("usesCleartextTraffic")] = (
+                    "true" if uses_cleartext_traffic else "false"
+                )
 
             orient_map = {"portrait": "1", "landscape": "0", "sensor": "4", "unspecified": "-1"}
+            soft_input_val: Optional[str] = None
+            if window_soft_input_mode:
+                soft_flags = {
+                    "stateunspecified": 0x00,
+                    "stateunchanged": 0x01,
+                    "statehidden": 0x02,
+                    "statealwayshidden": 0x03,
+                    "statevisible": 0x04,
+                    "statealwaysvisible": 0x05,
+                    "adjustunspecified": 0x00,
+                    "adjustresize": 0x10,
+                    "adjustpan": 0x20,
+                    "adjustnothing": 0x30,
+                }
+                mask = 0
+                recognized = False
+                for part in window_soft_input_mode.split("|"):
+                    tok = part.strip().lower()
+                    if tok in soft_flags:
+                        mask |= soft_flags[tok]
+                        recognized = True
+                    elif tok.startswith(("0x", "0X")):
+                        try:
+                            mask |= int(tok, 16)
+                            recognized = True
+                        except ValueError:
+                            pass
+                soft_input_val = f"0x{mask:x}" if recognized else window_soft_input_mode
+
             for act in app_elem.findall("activity"):
                 if app_label:
                     cur_act_lbl = act.attrib.get(_a("label"), "")
@@ -1346,16 +1401,24 @@ class AxmlEncoder:
                         act.attrib[_a("label")] = app_label
                 if orientation:
                     act.attrib[_a("screenOrientation")] = orient_map.get(orientation.lower(), orientation)
+                if soft_input_val:
+                    act.attrib[_a("windowSoftInputMode")] = soft_input_val
 
         if old_pkg and package_name and old_pkg != package_name:
-            for elem in root.iter():
+            def _rewrite_pkg(el: ET.Element) -> None:
+                if el.tag == "queries":
+                    return
                 for attr_key in (_a("name"), "name", _a("authorities")):
-                    val = elem.attrib.get(attr_key)
+                    val = el.attrib.get(attr_key)
                     if isinstance(val, str):
                         if val == old_pkg:
-                            elem.attrib[attr_key] = package_name
+                            el.attrib[attr_key] = package_name
                         elif val.startswith(old_pkg + "."):
-                            elem.attrib[attr_key] = package_name + val[len(old_pkg) :]
+                            el.attrib[attr_key] = package_name + val[len(old_pkg) :]
+                for child in el:
+                    _rewrite_pkg(child)
+
+            _rewrite_pkg(root)
 
         return cls.encode(ET.tostring(root, encoding="unicode"))
 
@@ -1373,6 +1436,9 @@ class AxmlEncoder:
         target_sdk: Optional[int] = None,
         request_legacy_external_storage: Optional[bool] = None,
         orientation: Optional[str] = None,
+        uses_cleartext_traffic: Optional[bool] = None,
+        window_soft_input_mode: Optional[str] = None,
+        queries_packages: Optional[Sequence[str]] = None,
     ) -> bytes:
         """Patches binary AXML metadata, SDK levels, flags, and permissions cleanly."""
         if len(axml_bytes) < 36 or axml_bytes[:2] != b"\x03\x00":
@@ -1384,6 +1450,9 @@ class AxmlEncoder:
             or target_sdk is not None
             or request_legacy_external_storage is not None
             or orientation is not None
+            or uses_cleartext_traffic is not None
+            or window_soft_input_mode is not None
+            or queries_packages
         ):
             rebuilt = cls._patch_via_xml_roundtrip(
                 axml_bytes,
@@ -1396,6 +1465,9 @@ class AxmlEncoder:
                 target_sdk=target_sdk,
                 request_legacy_external_storage=request_legacy_external_storage,
                 orientation=orientation,
+                uses_cleartext_traffic=uses_cleartext_traffic,
+                window_soft_input_mode=window_soft_input_mode,
+                queries_packages=queries_packages,
             )
             if rebuilt is not None:
                 return rebuilt
@@ -1421,6 +1493,7 @@ class AxmlEncoder:
         body = bytearray(axml_bytes[8 + sp_size :])
         pos = 0
         old_pkg: Optional[str] = None
+        has_queries = False
         perm_chunks_pos: Optional[int] = None
         existing_perms: set[str] = set()
         while pos + 8 <= len(body):
@@ -1452,9 +1525,23 @@ class AxmlEncoder:
                             strings[a_data] = app_label
                     elif tag_name == "uses-permission" and attr_name == "name" and 0 <= a_data < len(strings):
                         existing_perms.add(strings[a_data])
-                if tag_name == "uses-permission" and perm_chunks_pos is None:
+                if tag_name == "queries":
+                    has_queries = True
+                elif tag_name == "uses-permission" and perm_chunks_pos is None:
                     perm_chunks_pos = pos
             pos += cs
+
+        if has_queries and old_pkg and package_name and old_pkg != package_name:
+            rebuilt = cls._patch_via_xml_roundtrip(
+                axml_bytes,
+                package_name=package_name,
+                app_label=app_label,
+                version_code=version_code,
+                version_name=version_name,
+                permissions=norm_perms,
+            )
+            if rebuilt is not None:
+                return rebuilt
 
         # Inject additional uses-permission elements if provided
         if norm_perms and perm_chunks_pos is None:

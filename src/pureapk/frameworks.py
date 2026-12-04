@@ -1346,6 +1346,9 @@ def _pack_mobile_python_app(
             xml_min_sdk: Optional[int] = None
             xml_target_sdk: Optional[int] = None
             xml_legacy: Optional[bool] = None
+            xml_cleartext: Optional[bool] = None
+            xml_soft_input: Optional[str] = None
+            xml_queries_pkgs: List[str] = []
             xml_perms: List[str] = []
             local_m = manifest_path.read_bytes() if manifest_path.exists() else b""
             local_is_binary = len(local_m) >= 4 and local_m[:2] == b"\x03\x00"
@@ -1372,6 +1375,16 @@ def _pack_mobile_python_app(
                 m_leg = re.search(r'android:requestLegacyExternalStorage="(true|false)"', txt_m, re.IGNORECASE)
                 if m_leg:
                     xml_legacy = (m_leg.group(1).lower() == "true")
+                m_clr = re.search(r'android:usesCleartextTraffic="(true|false)"', txt_m, re.IGNORECASE)
+                if m_clr:
+                    xml_cleartext = (m_clr.group(1).lower() == "true")
+                m_soft = re.search(r'android:windowSoftInputMode="([^"]+)"', txt_m)
+                if m_soft:
+                    xml_soft_input = m_soft.group(1)
+                for q_block in re.findall(r'<queries\b[^>]*>(.*?)</queries>', txt_m, re.DOTALL):
+                    for q_pkg in re.findall(r'<package\s+[^>]*android:name="([^"]+)"', q_block):
+                        if q_pkg not in xml_queries_pkgs:
+                            xml_queries_pkgs.append(q_pkg)
                 xml_perms = [
                     normalize_permission(p)
                     for p in re.findall(r'<uses-permission\s+[^>]*android:name="([^"]+)"', txt_m)
@@ -1413,6 +1426,9 @@ def _pack_mobile_python_app(
                     target_sdk=eff_tgt,
                     request_legacy_external_storage=eff_legacy,
                     orientation=final_orient,
+                    uses_cleartext_traffic=xml_cleartext,
+                    window_soft_input_mode=xml_soft_input,
+                    queries_packages=xml_queries_pkgs or None,
                 )
             builder.add_bytes("AndroidManifest.xml", raw_m)
         else:

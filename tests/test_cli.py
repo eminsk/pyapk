@@ -19,6 +19,16 @@ def test_cli_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert "manifest" in captured.out
 
 
+def test_cli_version_matches_package(capsys: pytest.CaptureFixture[str]) -> None:
+    import pureapk
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+    assert exc.value.code == 0
+    captured = capsys.readouterr()
+    assert f"pureapk {pureapk.__version__}" in captured.out
+
+
 def test_cli_info_human(sample_apk_file: str, capsys: pytest.CaptureFixture[str]) -> None:
     code = main(["info", sample_apk_file])
     assert code == 0

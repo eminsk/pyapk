@@ -387,6 +387,7 @@ def _pack_mobile_framework_cli(args: argparse.Namespace, helper_cls: type, frame
         app_title=args.title,
         release=getattr(args, "release", False),
         channel=getattr(args, "channel", None),
+        orientation=getattr(args, "orientation", None),
         keystore=getattr(args, "keystore", None),
         password=getattr(args, "password", ""),
         alias=getattr(args, "alias", None),
@@ -839,11 +840,13 @@ def cmd_generate_keystore(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from pureapk import __version__
+
     parser = argparse.ArgumentParser(
         prog="pureapk",
         description="High-performance pure Python APK inspection, alignment, and packaging toolkit.",
     )
-    parser.add_argument("-V", "--version", action="version", version="pureapk 1.0.1")
+    parser.add_argument("-V", "--version", action="version", version=f"pureapk {__version__}")
 
     subparsers = parser.add_subparsers(dest="command", help="Sub-commands")
 
@@ -981,6 +984,7 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--legacy-storage", action="store_true", help="Enable android:requestLegacyExternalStorage=true for Android 10 (API 29)")
         parser.add_argument("--min-sdk", type=int, help="Android minSdkVersion override")
         parser.add_argument("--target-sdk", type=int, help="Android targetSdkVersion override")
+        parser.add_argument("--orientation", help="Screen orientation (portrait, landscape, sensor, user)")
         parser.add_argument("--packages", help="Comma-separated pure-Python packages from environment to bundle into _applibs")
         parser.add_argument("--seed-android-shim", action="store_true", help="Bundle pure-Python android/android.permissions shim when absent")
 

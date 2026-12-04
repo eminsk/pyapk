@@ -14,9 +14,10 @@ Package: python3-pureapk
 Architecture: all
 Depends: ${misc:Depends},
          ${python3:Depends}
-Description: Pure Python Android APK Engine, Multi-Store Packager & Toolchain
- Ultra-fast zero-dependency Android APK engine, decoder, and multi-store packager
- written in pure Python. Provides zero-copy memoryview parsing for binary
- AndroidManifest.xml and DEX headers, with first-class scaffolding and packaging
- toolchains for Kivy, Pygame, Flet, BeeWare (Toga), Ren'Py, and WebView apps,
- plus store bundles for Google Play (.aab), Apple (.ipa), and Windows Store (.msix).
+Description: Pure Python Android APK & Apple IPA Engine, Multi-Store Packager & Toolchain
+ Ultra-fast zero-dependency Android APK & Apple iOS IPA engine, decoder, and
+ multi-store packager written in pure Python. Provides zero-copy memoryview
+ parsing for binary AndroidManifest.xml, DEX headers, and Apple Mach-O/IPA
+ bundles, pure-Python Qt6/PySide6/QtWebEngine and Pygame compatibility shims
+ with Dalvik WebView DEX bridges, plus store packaging for Google Play (.aab),
+ Apple App Store (.ipa), and Windows Store (.msix).

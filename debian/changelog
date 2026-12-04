@@ -1,3 +1,12 @@
+python-pureapk (1.16.0-1) unstable; urgency=medium
+
+  * Release version 1.16.0: Pure-Python Qt6/PySide6 + QtWebEngine Android WebView bridge and hardened Apple iOS IPA/Mach-O toolchain.
+  * Added pureapk._webview_dex (Dalvik DEX 035 WebViewCallback / BridgeWebViewClient / BridgeWebChromeClient generator) and pureapk._qt_shim (PyQt6 / PySide6 / PyQt5 / PySide2 runtime shim backed by native Chromium android.webkit.WebView, QMainWindow/QToolBar chrome, QTabWidget/QStackedWidget Z-order isolation, FrameLayoutParams.setMargins JNI alignment, and AdBlock QWebEngineUrlRequestInterceptor).
+  * Updated PySideAppHelper / PyQtAppHelper and CLI pack-pyqt / pack-pyside commands to seed QtWebEngine shims, multi-DEX bridges, usesCleartextTraffic, and adjustResize soft-input policies automatically when packaging on Kivy/Python Android runtimes.
+  * Added pure-Python Mach-O & Universal FAT binary parser (AppleAppHelper.inspect_macho), POSIX +x executable mode preservation (ipa_entry_external_attr in IPABuilder and IPASigner), profile expiration and wildcard bundle-ID verification, CodeResources missing-file checks, XML/HTML-safe Info.plist generation with UILaunchScreen and ATS options, and CLI pack-ipa/init-ios enhancements.
+
+ -- eminsk <M_N_N@tut.by>  Fri, 04 Dec 2026 10:40:00 -0500
+
 python-pureapk (1.15.5-1) unstable; urgency=medium
 
   * Release version 1.15.5: Native Kivy/Pygame assets/ bundling into assets/private.tar and desktop build/config exclusion fixes.

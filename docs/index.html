@@ -471,7 +471,7 @@
   <section class="hero">
     <div class="container">
       <div class="hero-badge" data-i18n="hero-badge">
-        🚀 Версия 1.15.5 • Production / Stable • 0 Внешних Зависимостей
+        🚀 Версия 1.16.0 • Production / Stable • 0 Внешних Зависимостей
       </div>
       <h1 data-i18n="hero-title">
         Pure Python Движок для <br>
@@ -488,7 +488,7 @@
 
       <!-- Badges -->
       <div class="badges-bar">
-        <a href="https://pypi.org/project/pureapk/" target="_blank"><img src="https://img.shields.io/pypi/v/pureapk?logo=pypi&logoColor=white&label=PyPI&color=0969da&v=1.15.5" alt="PyPI"></a>
+        <a href="https://pypi.org/project/pureapk/" target="_blank"><img src="https://img.shields.io/pypi/v/pureapk?logo=pypi&logoColor=white&label=PyPI&color=0969da&v=1.16.0" alt="PyPI"></a>
         <a href="https://anaconda.org/m_n_nik/pureapk" target="_blank"><img src="https://img.shields.io/conda/vn/m_n_nik/pureapk?logo=anaconda&logoColor=white&label=Conda&color=44A833" alt="Conda"></a>
         <a href="https://eminsk.github.io/ppa/" target="_blank"><img src="https://img.shields.io/badge/Debian%20%2F%20Ubuntu-APT%20PPA-E95420.svg?style=flat" alt="PPA"></a>
         <img src="https://img.shields.io/badge/python-3.8_--_3.16-3776AB.svg?style=flat&logo=python&logoColor=white" alt="Python">
@@ -704,12 +704,12 @@ pureapk pack-webview web_app/ -o webview.apk --release</code></pre>
       <div id="tab-pyside" class="tab-content">
         <div class="code-window">
           <div class="code-header">
-            <span>PySide6 / PyQt Terminal</span>
+            <span>PySide6 / PyQt6 + QtWebEngine Terminal</span>
             <button class="copy-btn" onclick="copyCode('code-pyside')">Copy</button>
           </div>
-          <pre id="code-pyside"><code># Qt for Android интеграция
-pureapk init-pyside qt_project --title "PySide6 App"
-pureapk pack-pyside qt_project/ -o qt_app.apk --release</code></pre>
+          <pre id="code-pyside"><code># Qt6 / PyQt6 / PySide6 + Chromium QtWebEngine мост для Android
+pureapk init-pyqt qt_browser --title "Qt6 Browser"
+pureapk pack-pyqt qt_browser/ -o qt_browser.apk -p com.example.qtbrowser --orientation portrait --release</code></pre>
         </div>
       </div>
 
@@ -717,15 +717,18 @@ pureapk pack-pyside qt_project/ -o qt_app.apk --release</code></pre>
       <div id="tab-stores" class="tab-content">
         <div class="code-window">
           <div class="code-header">
-            <span>Multi-Store Distribution API</span>
+            <span>Multi-Store & Apple IPA Distribution API</span>
             <button class="copy-btn" onclick="copyCode('code-stores')">Copy</button>
           </div>
           <pre id="code-stores"><code># Google Play: Сборка Android App Bundle (.aab)
 pureapk pack-aab my_project/ -o release.aab
 
-# Apple App Store: Генерация Info.plist и упаковка .ipa
-pureapk init-ios ios_app --title "MyIOSApp" --bundle-id "com.company.app"
-pureapk pack-ipa ios_app/ -o release.ipa --title "MyIOSApp"
+# Apple App Store & OTA: Info.plist, Mach-O аудит, подпись CodeResources Spec v2
+pureapk init-ios ios_app --title "MyIOSApp" --bundle-id "com.company.app" --webview
+pureapk pack-ipa ios_app/ -o release.ipa --title "MyIOSApp" --version 1.2.0 --allow-http
+pureapk sign-ipa release.ipa -o signed.ipa --p12 dev.p12 --password secret --profile app.mobileprovision
+pureapk ipa-check --ipa signed.ipa --p12 dev.p12 --password secret
+pureapk ipa-ota signed.ipa --url https://example.com/signed.ipa --html
 
 # Microsoft Store: Генерация AppxManifest и .msix с 64KB BlockMap хешами
 pureapk init-windows win_app --title "MyWinApp" --package "MyCompany.App"
@@ -835,14 +838,34 @@ pureapk pack-msix win_app/ -o release.msix</code></pre>
           <td>Цифровая подпись APK схемами v1 (JAR) и v2 (APK Signing Block)</td>
         </tr>
         <tr>
+          <td><code>pureapk pack-pyqt</code></td>
+          <td><code>pureapk pack-pyqt ./qt_app/ -o app.apk --orientation portrait</code></td>
+          <td>Сборка PyQt6 / PySide6 + QtWebEngine в APK с нативным Chromium WebView и DEX-мостом</td>
+        </tr>
+        <tr>
           <td><code>pureapk pack-aab</code></td>
           <td><code>pureapk pack-aab ./app/ -o app.aab</code></td>
           <td>Сборка Google Play Android App Bundle с BundleConfig.pb</td>
         </tr>
         <tr>
           <td><code>pureapk pack-ipa</code></td>
-          <td><code>pureapk pack-ipa ./app/ -o app.ipa</code></td>
-          <td>Упаковка приложения для Apple App Store с PkgInfo и Info.plist</td>
+          <td><code>pureapk pack-ipa ./app/ -o app.ipa --version 1.0 --allow-http</code></td>
+          <td>Упаковка Apple iOS IPA с PkgInfo, UILaunchScreen, сохранением +x прав Mach-O и CodeResources</td>
+        </tr>
+        <tr>
+          <td><code>pureapk sign-ipa</code></td>
+          <td><code>pureapk sign-ipa in.ipa -o out.ipa --profile prof.mobileprovision</code></td>
+          <td>Переподпись Apple .ipa (CodeResources Spec v2, авто-вызов zsign при наличии .p12)</td>
+        </tr>
+        <tr>
+          <td><code>pureapk ipa-check</code></td>
+          <td><code>pureapk ipa-check --ipa app.ipa --p12 dev.p12</code></td>
+          <td>Проверка связки сертификата, профиля, UDID, FairPlay DRM и Mach-O без Xcode</td>
+        </tr>
+        <tr>
+          <td><code>pureapk ipa-ota</code></td>
+          <td><code>pureapk ipa-ota app.ipa --url https://.../app.ipa --html</code></td>
+          <td>Генерация Apple OTA manifest.plist и HTML-страницы Safari (itms-services://)</td>
         </tr>
         <tr>
           <td><code>pureapk pack-msix</code></td>
@@ -974,7 +997,7 @@ pureapk pack-msix win_app/ -o release.msix</code></pre>
         'nav-modding': 'Моддинг APK',
         'nav-cli': 'CLI команды',
         'nav-install': 'Установка',
-        'hero-badge': '🚀 Версия 1.15.5 • Production / Stable • 0 Внешних Зависимостей',
+        'hero-badge': '🚀 Версия 1.16.0 • Production / Stable • 0 Внешних Зависимостей',
         'hero-title': 'Pure Python Движок для <br><span class="gradient-text">Android APK & Мульти-Стор Упаковщик</span>',
         'hero-desc': 'Забудьте про гигабайты Android SDK, NDK, Java и Gradle. Скоростной парсинг через zero-copy memoryview, нативное 16-килобайтное выравнивание под Android 15, распаковка Android Wheels и экспорт в Google Play, Apple App Store и Windows Store.',
         'feat-header': 'Почему pureapk уникален?',
@@ -1021,7 +1044,7 @@ pureapk pack-msix win_app/ -o release.msix</code></pre>
         'nav-modding': 'APK Modding',
         'nav-cli': 'CLI Reference',
         'nav-install': 'Install',
-        'hero-badge': '🚀 Version 1.15.5 • Production / Stable • Zero External Dependencies',
+        'hero-badge': '🚀 Version 1.16.0 • Production / Stable • Zero External Dependencies',
         'hero-title': 'Pure Python Engine for <br><span class="gradient-text">Android APK & Multi-Store Packaging</span>',
         'hero-desc': 'Forget gigabytes of Android SDK, NDK, Java, and Gradle. Zero-copy memoryview parsing, native Android 15 16KB page alignment, Android Wheels extraction, and multi-store distribution to Google Play, Apple App Store, and Windows Store.',
         'feat-header': 'Why pureapk Stands Alone',

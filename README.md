@@ -8,7 +8,7 @@
 [ 🇬🇧 English Documentation ](https://github.com/eminsk/pyapk#readme) | [ 🇷🇺 Документация на русском ](https://github.com/eminsk/pyapk/blob/main/README_RU.md)
 
 [![GitHub Release](https://img.shields.io/github/v/release/eminsk/pyapk?logo=github&label=Release&color=0969da)](https://github.com/eminsk/pyapk/releases)
-[![PyPI Version](https://img.shields.io/pypi/v/pureapk?logo=pypi&logoColor=white&label=PyPI&color=0969da&v=1.15.5)](https://pypi.org/project/pureapk/)
+[![PyPI Version](https://img.shields.io/pypi/v/pureapk?logo=pypi&logoColor=white&label=PyPI&color=0969da&v=1.16.0)](https://pypi.org/project/pureapk/)
 [![Conda Version](https://img.shields.io/conda/vn/m_n_nik/pureapk?logo=anaconda&logoColor=white&label=Conda&color=44A833)](https://anaconda.org/m_n_nik/pureapk)
 [![PyPI Downloads](https://img.shields.io/pypi/dm/pureapk.svg?style=flat&logo=pypi)](https://pypi.org/project/pureapk/)
 [![Debian / Ubuntu PPA](https://img.shields.io/badge/Debian%20%2F%20Ubuntu-APT%20PPA-E95420.svg?style=flat)](https://eminsk.github.io/ppa/)
@@ -86,7 +86,7 @@ uv add pureapk
 
 ### Install Pre-Built Universal Wheel Directly from GitHub
 ```bash
-pip install https://github.com/eminsk/pyapk/releases/download/v1.15.5/pureapk-1.15.5-py3-none-any.whl
+pip install https://github.com/eminsk/pyapk/releases/download/v1.16.0/pureapk-1.16.0-py3-none-any.whl
 ```
 
 ### Ubuntu / Debian (Official APT PPA)
@@ -98,7 +98,7 @@ curl -sS https://eminsk.github.io/ppa/setup.sh | sudo bash
 sudo apt install python3-pureapk
 
 # Or install standalone .deb package directly
-sudo dpkg -i python3-pureapk_1.15.5-1_all.deb
+sudo dpkg -i python3-pureapk_1.16.0-1_all.deb
 ```
 
 ### Conda / Mamba / Pixi (Anaconda.org)
@@ -313,6 +313,31 @@ pureapk pack-pygame ./my_game -o MyGame.apk --runtime-apk ./base_runtime.apk \
 - **Automatic `_applibs` Bundling (`--packages`)**: Packages selected pure-Python libraries into `_applibs` with automated bootstrap path registration and orphan directory protection.
 - **Hardened Android Shims (`--seed-android-shim`)**: Seeds GC-safe PyJNIus `android.runnable`, `android.permissions`, `android.to_jint()`, `android.hide_presplash`, `android.set_system_bars_color(..., nav_color=...)`, plus `PythonJavaClass.__javacontext__ = "app"`, `exceptiongroup` shims, and `sitecustomize` startup guards.
 
+### 13. Qt6 / PyQt6 / PySide6 & `QtWebEngineView` Android Browser Bridge (`v1.16.0+`)
+
+`pureapk` (`_qt_shim` + `_webview_dex`) allows desktop/mobile Qt browser and GUI apps (`PyQt6`, `PySide6`, `PyQt5`, `PySide2`) to run directly inside standard Kivy/SDL2 Android runtimes backed by hardware-accelerated Chromium `android.webkit.WebView` without bundling bulky Qt binaries:
+
+```bash
+# Scaffold and package a QtWebEngine browser app (aliases: init-pyside/init-pyqt, pack-pyside/pack-pyqt)
+pureapk init-pyqt my_qt_browser --title "Qt6 Browser"
+pureapk pack-pyqt my_qt_browser/ -o qt_browser.apk -p com.example.qtbrowser --orientation portrait --release
+```
+
+- **Pure-Python Dalvik WebView DEX Bridge (`pureapk._webview_dex`)**: Generates a valid multi-DEX `classes*.dex` (`WebViewCallback`, `BridgeWebViewClient`, `BridgeWebChromeClient`) with zero JDK/d8 tools, enabling real Chromium `shouldBlockUrl` (AdBlock) interception on the IO thread, progress/title/URL/error callbacks, `DownloadListener`, and external `Intent` handling (`tel:`, `mailto:`, `tg:`).
+- **Full Qt Browser Chrome & Multi-Tab Sync**: Supports `QMainWindow` (`addToolBar`, `setCentralWidget`, `statusBar`), `QToolBar` (`addAction`, `addWidget`, compact bars), `QTabWidget` / `QStackedWidget` per-tab WebView visibility isolation, `QWebEngineProfile.setUrlRequestInterceptor(...)`, `QLineEdit`, `QProgressBar`, `QDialog`/`QMessageBox`, `QThread`, thread-safe `pyqtSignal` -> `Clock` marshaling, white default WebView canvas (`AndroidColor.WHITE`), and explicit `FrameLayoutParams.setMargins(...)` JNI layout synchronization.
+
+```python
+from pureapk import PyQtAppHelper, build_webview_bridge_dex
+
+PyQtAppHelper.pack_app(
+    source_dir="./qt_browser",
+    output_apk="QtBrowser.apk",
+    package_name="com.example.qtbrowser",
+    app_title="Qt6 Browser",
+    orientation="portrait",
+)
+```
+
 
 ---
 
@@ -328,7 +353,7 @@ pureapk pack-pygame ./my_game -o MyGame.apk --runtime-apk ./base_runtime.apk \
 | **BeeWare (Toga)** | Native system widgets (`android.widget.*`, UIKit, WinUI) | `TogaAppHelper` | Android APK, Google Play AAB, iOS IPA, Windows MSIX |
 | **Ren'Py** | Visual novels, branching interactive fiction & story games | `RenPyAppHelper` | Android APK, Google Play AAB, Windows MSIX |
 | **WebView Apps** | HTML5/CSS/Tailwind UI + lightweight Python local backend | `WebViewAppHelper` | Android APK, Google Play AAB, iOS IPA, Windows MSIX |
-| **PySide6 / PyQt** | Qt for Android & Windows desktop applications | `PySideAppHelper` | Android APK, Google Play AAB, Windows MSIX |
+| **PySide6 / PyQt** | Qt6/Qt5 widgets + Chromium `QtWebEngine` Android bridge | `PySideAppHelper` / `PyQtAppHelper` | Android APK, Google Play AAB, Windows MSIX |
 
 ```bash
 # Scaffold mobile & desktop projects
@@ -378,14 +403,29 @@ pureapk generate-keystore -o release.keystore --alias production
 pureapk pack-aab my_app/ -o application.aab
 ```
 
-### 2. Apple App Store (`.ipa` & `Info.plist`)
-Scaffold and bundle iOS apps ready for Apple Transporter / App Store Connect:
+### 2. Apple App Store (`.ipa`, `Info.plist`, Mach-O & CodeResources Spec v2)
+Scaffold, build, sign, inspect, and distribute Apple iOS `.ipa` bundles without requiring macOS hardware:
 ```bash
-# Scaffold iOS project with Info.plist
-pureapk init-ios ios_project --title "MyIOSApp" --bundle-id "com.company.iosapp"
+# Scaffold iOS project with UILaunchScreen-ready Info.plist (add --webview for WKWebView/ATS apps)
+pureapk init-ios ios_project --title "MyIOSApp" --bundle-id "com.company.iosapp" --version 1.2.0 --min-ios 15.0
 
-# Pack into Apple App Store .ipa archive
-pureapk pack-ipa ios_project/ -o application.ipa --title "MyIOSApp"
+# Pack into Apple .ipa archive (preserves POSIX +x permissions for Mach-O/scripts & signs Spec v2 CodeResources)
+pureapk pack-ipa ios_project/ -o application.ipa --title "MyIOSApp" --bundle-id "com.company.iosapp" --version 1.2.0 --allow-http
+
+# Inspect IPA integrity, Mach-O slices (arm64/x86_64, FairPlay DRM, WebKit/UIKit), POSIX +x modes, & profile expiration
+pureapk verify application.ipa
+
+# Generate wireless Over-The-Air (OTA) manifest.plist & Safari install page
+pureapk ipa-ota application.ipa --url https://example.com/application.ipa --html --manifest-url https://example.com/manifest.plist
+```
+
+Python API for Apple Mach-O & IPA validation:
+```python
+from pureapk import AppleAppHelper, IPABuilder, IPASigner
+
+report = AppleAppHelper.verify_ipa("application.ipa")
+print("Bundle ID:", report["bundle_id"], "Archs:", report["macho_info"]["architectures"])
+print("Sideload Ready:", report["sideload_ready"], "Executable +x:", report["executable_mode_valid"])
 ```
 
 ### 3. Microsoft Windows Store (`.msix` & `AppxBlockMap.xml`)
@@ -446,28 +486,32 @@ Distribution to official app stores and local testing requires digital signature
 
 ---
 
-### 2. 🍏 Apple App Store (iOS & macOS)
+### 2. 🍏 Apple App Store & Sideloading (iOS & macOS)
 
 - **Requirements**:
-  1. **Apple Developer Program** account ($99/year).
-  2. **Distribution Certificate** (`.p12` file exported from Apple Developer portal).
-  3. **Provisioning Profile** (`embedded.mobileprovision`) matching your App ID (`com.company.myapp`).
-- **Workflow with pureapk**:
-  1. Scaffold project with valid `Info.plist`:
+  1. **Apple Developer Program** account ($99/year) — or free Apple ID for local 7-day sideloading via AltStore/Sideloadly.
+  2. **CSR & Certificate** (`.certSigningRequest` + `.cer` imported into `.p12` via `pureapk ipa-csr` and `pureapk ipa-import-cert`).
+  3. **Provisioning Profile** (`embedded.mobileprovision`) matching your App ID (`com.company.myapp`) and device UDIDs (for Development / Ad Hoc).
+- **Workflow with pureapk (cross-platform on Windows, Linux & macOS)**:
+  1. Generate a CSR & import your Apple `.cer` into `.p12`:
+     ```bash
+     pureapk ipa-csr -o developer.certSigningRequest --email dev@company.com --name "Team Name"
+     pureapk ipa-import-cert --cer ios_distribution.cer --key developer.key -o cert.p12 --password secret
+     ```
+  2. Scaffold & pack with XML-safe `Info.plist` (`UILaunchScreen`, `CFBundleURLTypes`, optional ATS `--allow-http`) and automatic POSIX `+x` executable mode preservation:
      ```bash
      pureapk init-ios my_app --title "CoolApp" --bundle-id "com.company.coolapp"
+     pureapk pack-ipa my_app/ -o CoolApp.ipa --title "CoolApp" --version 1.0.0
      ```
-  2. Include `embedded.mobileprovision` and build the `.ipa`:
+  3. Sign / re-sign and validate credentials (detects Xcode error `0xe8008015`, expired profiles, wildcard App IDs, and FairPlay encryption):
      ```bash
-     pureapk pack-ipa my_app/ -o CoolApp.ipa --title "CoolApp"
+     pureapk sign-ipa CoolApp.ipa -o Signed.ipa --p12 cert.p12 --password secret --profile embedded.mobileprovision
+     pureapk ipa-check --p12 cert.p12 --password secret --profile embedded.mobileprovision --ipa Signed.ipa
+     pureapk ipa-profile Signed.ipa
      ```
-  3. Code Signing:
-     - **On macOS**: `codesign -s "Apple Distribution: Team Name (TEAM_ID)" --entitlements entitlements.plist Payload/CoolApp.app`
-     - **On Windows / Linux** (without Mac): using open-source cross-platform `zsign`:
-       ```bash
-       zsign -k cert.p12 -p password -m embedded.mobileprovision -o Signed.ipa CoolApp.ipa
-       ```
-  4. Submit to App Store: Upload using **Apple Transporter** (free for Windows and macOS) directly to **App Store Connect**.
+  4. Native Mach-O binary signing on macOS / Linux / Windows:
+     - **macOS**: `codesign -s "Apple Distribution: Team Name (TEAM_ID)" --entitlements entitlements.plist Payload/CoolApp.app`
+     - **Windows / Linux**: install open-source `zsign` (automatically used by `sign-ipa` when on `PATH`) or upload release builds via **Apple Transporter** to **App Store Connect**.
 
 ---
 
@@ -550,6 +594,8 @@ pureapk pack-pygame my_game/ -o game.apk --release
 
 pureapk init-pyside my_qt --title "PySide App"
 pureapk pack-pyside my_qt/ -o qt.apk --release
+pureapk init-pyqt my_browser --title "PyQt6 Browser"
+pureapk pack-pyqt my_browser/ -o qt_browser.apk --orientation portrait --release
 
 # Install Dependencies directly into Application Folder
 pureapk install-deps my_app/ requests certifi urllib3
@@ -583,14 +629,19 @@ pureapk pack-wheel my_app/ -o dist/ -n my-app -v 1.0.0 --python-tag cp310 --abi 
 # Build Universal Engine Wheels Decoupled from Local Environment
 pureapk pack-wheel -o dist/ -n kivy-engine --framework kivy --python-tag cp310 --abi arm64-v8a
 
-# Verify Apple iOS IPA Package without macOS Hardware (AltStore / Sideloadly ready)
+# Apple iOS IPA Packaging, Mach-O Verification, Signing & OTA Distribution (without macOS)
+pureapk init-ios ios_app/ --title "MyIOSApp" --bundle-id "com.company.app" [--webview]
+pureapk pack-ipa ios_app/ -o app.ipa --title "MyIOSApp" [--version 1.0.0 --min-ios 15.0 --allow-http]
 pureapk verify my_app.ipa
-pureapk verify-ipa my_app.ipa
+pureapk sign-ipa my_app.ipa -o signed.ipa --profile embedded.mobileprovision --p12 dev.p12 --password secret
+pureapk ipa-profile my_app.ipa
+pureapk ipa-check --p12 dev.p12 --password secret --profile embedded.mobileprovision --ipa signed.ipa
+pureapk ipa-ota signed.ipa --url https://example.com/signed.ipa --html --manifest-url https://example.com/manifest.plist
+pureapk ipa-csr -o developer.certSigningRequest --email dev@company.com --name "Team Name"
+pureapk ipa-import-cert --cer ios.cer --key developer.key -o dev.p12 --password secret
 
-# Multi-Store Packaging (Google Play AAB, Apple IPA, Microsoft Store MSIX)
+# Google Play AAB, Microsoft Store MSIX & Keystore
 pureapk pack-aab project_dir/ -o app.aab
-pureapk init-ios ios_app/ --title "MyIOSApp" --bundle-id "com.company.app"
-pureapk pack-ipa ios_app/ -o app.ipa --title "MyIOSApp"
 pureapk init-windows win_app/ --title "MyWinApp" --package "MyCompany.MyWinApp"
 pureapk pack-msix win_app/ -o app.msix
 pureapk generate-keystore -o release.keystore --alias production

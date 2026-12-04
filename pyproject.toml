@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pureapk"
-version = "1.15.5"
-description = "High-performance pure Python APK inspection, multi-store packager, and framework toolchain with zero dependencies."
+version = "1.16.0"
+description = "High-performance pure Python Android APK & Apple IPA engine, QtWebEngine Android bridge, and multi-store packager with zero dependencies."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [

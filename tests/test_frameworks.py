@@ -847,3 +847,45 @@ def test_pygame_shim_seeding_surface_draw_and_activity_resolution(tmp_path: Path
             assert "_applibs/pygame/__init__.py" in names
             assert "sitecustomize.py" in names
 
+
+def test_sitecustomize_sets_orientation_noflag_and_certifi(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import os
+    import re
+    import sys
+    import types
+    from pureapk.frameworks import _generate_sitecustomize_script, _KIVY_COMPAT_SHIM_CODE
+
+    sc_portrait = _generate_sitecustomize_script(orientation="portrait").decode("utf-8")
+    compile(sc_portrait, "sitecustomize_portrait.py", "exec")
+    assert 'KIVY_ORIENTATION' in sc_portrait and "'Portrait'" in sc_portrait
+    assert 'SDL_HINT_ORIENTATION' in sc_portrait and "'Portrait'" in sc_portrait
+
+    sc_landscape = _generate_sitecustomize_script(b"USER_CUSTOM = 1\n", orientation="landscape").decode("utf-8")
+    compile(sc_landscape, "sitecustomize_landscape.py", "exec")
+    assert "LandscapeLeft LandscapeRight" in sc_landscape
+    assert "USER_CUSTOM = 1" in sc_landscape
+
+    ca_file = tmp_path / "cacert.pem"
+    ca_file.write_text("dummy ca", encoding="utf-8")
+    fake_certifi = types.ModuleType("certifi")
+    fake_certifi.where = lambda: str(ca_file)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "certifi", fake_certifi)
+    monkeypatch.setenv("ANDROID_ARGUMENT", "/data/user/0/test/files/app")
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("KIVY_ORIENTATION", raising=False)
+    monkeypatch.delenv("SDL_HINT_ORIENTATION", raising=False)
+
+    ns: dict[str, object] = {}
+    exec(_KIVY_COMPAT_SHIM_CODE, ns)
+    assert hasattr(re, "NOFLAG")
+    assert os.environ["SSL_CERT_FILE"] == str(ca_file)
+    assert os.environ["REQUESTS_CA_BUNDLE"] == str(ca_file)
+    assert "KIVY_ORIENTATION" in sc_portrait
+    exec(
+        sc_portrait.split("def _pureapk_install_exceptiongroup_shim")[0],
+        {"__file__": str(tmp_path / "sitecustomize.py")},
+    )
+    assert os.environ["KIVY_ORIENTATION"] == "Portrait"
+    assert os.environ["SDL_HINT_ORIENTATION"] == "Portrait"
+

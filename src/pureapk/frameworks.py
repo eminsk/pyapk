@@ -496,11 +496,49 @@ def _inject_sitecustomize_into_main(main_bytes: bytes) -> bytes:
     new_lines = lines[:insert_after_line] + [snippet] + lines[insert_after_line:]
     return "".join(new_lines).encode("utf-8")
 
-_KIVY_COMPAT_SHIM_CODE = '''# Kivy runtime compatibility helpers (Kivy 2.2.x Android DisplayMetrics + graphics aliases)
+_SDL_ORIENTATION_HINTS: Dict[str, Tuple[str, str]] = {
+    "portrait": ("Portrait", "Portrait"),
+    "reverse_portrait": ("PortraitUpsideDown", "PortraitUpsideDown"),
+    "sensor_portrait": ("Portrait", "Portrait PortraitUpsideDown"),
+    "user_portrait": ("Portrait", "Portrait PortraitUpsideDown"),
+    "landscape": ("LandscapeLeft", "LandscapeLeft LandscapeRight"),
+    "reverse_landscape": ("LandscapeRight", "LandscapeRight"),
+    "sensor_landscape": ("LandscapeLeft", "LandscapeLeft LandscapeRight"),
+    "user_landscape": ("LandscapeLeft", "LandscapeLeft LandscapeRight"),
+}
+
+
+def _make_orientation_env_code(orientation: Optional[str]) -> str:
+    """Builds early SDL2/Kivy orientation env defaults so AndroidManifest lock isn't overridden to FULL_SENSOR."""
+    key = (orientation or "").strip().lower()
+    pair = _SDL_ORIENTATION_HINTS.get(key)
+    if not pair:
+        return ""
+    kivy_val, sdl_val = pair
+    return (
+        "import os as _os_orient\n"
+        f'_os_orient.environ.setdefault("KIVY_ORIENTATION", {kivy_val!r})\n'
+        f'_os_orient.environ.setdefault("SDL_HINT_ORIENTATION", {sdl_val!r})'
+    )
+
+
+_KIVY_COMPAT_SHIM_CODE = '''# Kivy runtime compatibility helpers (Python 3.10 shims, SSL CA roots, DisplayMetrics & graphics aliases)
 def _pureapk_patch_kivy_compat():
     import os as _os
+    import re as _re
+    if not hasattr(_re, "NOFLAG"):
+        _re.NOFLAG = 0
     if not (_os.environ.get("ANDROID_PRIVATE") or _os.environ.get("ANDROID_ARGUMENT")):
         return
+    if "SSL_CERT_FILE" not in _os.environ or "REQUESTS_CA_BUNDLE" not in _os.environ:
+        try:
+            import certifi as _certifi
+            _ca_path = _certifi.where()
+            if _ca_path and _os.path.isfile(_ca_path):
+                _os.environ.setdefault("SSL_CERT_FILE", _ca_path)
+                _os.environ.setdefault("REQUESTS_CA_BUNDLE", _ca_path)
+        except Exception:
+            pass
     # Avoid negative/zero Hardware.metrics.scaledDensity bugs on Android 10+ by reading DisplayMetrics early
     if "KIVY_DPI" not in _os.environ or "KIVY_METRICS_DENSITY" not in _os.environ:
         _dpi_val, _dens_val = 320.0, 2.0
@@ -649,8 +687,12 @@ _pureapk_patch_pyjnius()
 '''
 
 
-def _generate_sitecustomize_script(user_script: Optional[bytes] = None) -> bytes:
+def _generate_sitecustomize_script(
+    user_script: Optional[bytes] = None,
+    orientation: Optional[str] = None,
+) -> bytes:
     """Generates a clean sitecustomize.py ensuring sys.path for _applibs, py310 compat shims, and PyJNIus fixes."""
+    orient_code = _make_orientation_env_code(orientation)
     if user_script:
         user_str = user_script.decode("utf-8", errors="replace")
         header_parts = []
@@ -663,6 +705,8 @@ def _generate_sitecustomize_script(user_script: Optional[bytes] = None) -> bytes
                 '    if os.path.isdir(_p) and _p not in sys.path:\n'
                 '        sys.path.insert(0, _p)'
             )
+        if orient_code and "SDL_HINT_ORIENTATION" not in user_str and "KIVY_ORIENTATION" not in user_str:
+            header_parts.append(orient_code)
         if "_pureapk_install_exceptiongroup_shim" not in user_str and "exceptiongroup" not in user_str:
             header_parts.append(_EXCEPTIONGROUP_SHIM_CODE.strip())
         if "_patch_pyjnius" not in user_str and "_pureapk_patch_pyjnius" not in user_str and "cls_storage" not in user_str:
@@ -673,7 +717,7 @@ def _generate_sitecustomize_script(user_script: Optional[bytes] = None) -> bytes
             return ("\n\n".join(header_parts) + "\n\n# --- User custom sitecustomize.py ---\n").encode("utf-8") + user_script
         return user_script
 
-    bootstrap = (
+    bootstrap_parts = [
         '''# -*- coding: utf-8 -*-
 """pureapk runtime bootstrap: sys.path, Python 3.10 shims, PyJNIus fixes, and Kivy compat."""
 import os
@@ -685,16 +729,12 @@ for _sub in ("_applibs", "src", "packages"):
     _sub_path = os.path.join(_pureapk_root, _sub)
     if os.path.isdir(_sub_path) and _sub_path not in sys.path:
         sys.path.insert(0, _sub_path)
-
-
 '''
-        + _EXCEPTIONGROUP_SHIM_CODE
-        + "\n\n"
-        + _PYJNIUS_PATCH_CODE
-        + "\n\n"
-        + _KIVY_COMPAT_SHIM_CODE
-    ).encode("utf-8")
-    return bootstrap
+    ]
+    if orient_code:
+        bootstrap_parts.append(orient_code)
+    bootstrap_parts.extend([_EXCEPTIONGROUP_SHIM_CODE, _PYJNIUS_PATCH_CODE, _KIVY_COMPAT_SHIM_CODE])
+    return "\n\n".join(bootstrap_parts).encode("utf-8")
 
 
 def _pack_framework_project(
@@ -705,6 +745,7 @@ def _pack_framework_project(
     package_name: Optional[str] = None,
     app_title: Optional[str] = None,
     runtime_apk: Optional[Union[str, Path]] = None,
+    orientation: Optional[str] = None,
 ) -> None:
     """Packages framework project folders: lib/, res/, assets/, root DEX/resources, and private python tarballs."""
     import io
@@ -910,7 +951,7 @@ def _pack_framework_project(
                 if has_native_so and not is_webview:
                     user_sc_py = src / "sitecustomize.py"
                     user_sc_bytes = user_sc_py.read_bytes() if user_sc_py.is_file() else None
-                    sc_code = _generate_sitecustomize_script(user_sc_bytes)
+                    sc_code = _generate_sitecustomize_script(user_sc_bytes, orientation=orientation)
                     sc_pyc = _compile_py_bytecode(
                         None,
                         "sitecustomize.py",
@@ -1371,7 +1412,7 @@ def _pack_mobile_python_app(
                     min_sdk=eff_min,
                     target_sdk=eff_tgt,
                     request_legacy_external_storage=eff_legacy,
-                    orientation=orientation,
+                    orientation=final_orient,
                 )
             builder.add_bytes("AndroidManifest.xml", raw_m)
         else:
@@ -1430,6 +1471,7 @@ def _pack_mobile_python_app(
             package_name=final_pkg,
             app_title=final_title,
             runtime_apk=runtime_apk,
+            orientation=final_orient,
         )
         builder.build()
     finally:

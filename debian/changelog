@@ -1,3 +1,11 @@
+python-pureapk (1.15.5-1) unstable; urgency=medium
+
+  * Release version 1.15.5: Native Kivy/Pygame assets/ bundling into assets/private.tar and desktop build/config exclusion fixes.
+  * Fixed _pack_framework_project() so project assets/ files for non-WebView native Python runtimes are packaged inside assets/private.tar (USTAR) instead of being skipped, while preserving private.tar/private.mp3/channel.txt APK-level entries.
+  * Excluded desktop build/config extensions (.bat, .cmd, .sh, .plist, .spec) from private.tar archives and added regression test coverage.
+
+ -- eminsk <M_N_N@tut.by>  Fri, 04 Dec 2026 08:13:00 -0500
+
 python-pureapk (1.15.4-1) unstable; urgency=medium
 
   * Release version 1.15.4: AXML <queries>/cleartext/windowSoftInputMode patching, pack-kivy --orientation CLI support, and dynamic CLI --version reporting.

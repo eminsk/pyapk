@@ -37,7 +37,7 @@ from pureapk.stores import (
 from pureapk.telemetry import CrashReporter, make_kivy_emergency_screen, setup_crash_reporter
 from pureapk.wheels import AndroidWheelHelper
 
-__version__ = "1.15.4"
+__version__ = "1.15.5"
 __author__ = "eminsk"
 __all__ = [
     "APK",

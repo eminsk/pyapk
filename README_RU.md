@@ -8,7 +8,7 @@
 [ 🇬🇧 English Documentation ](https://github.com/eminsk/pyapk#readme) | [ 🇷🇺 Документация на русском ](https://github.com/eminsk/pyapk/blob/main/README_RU.md)
 
 [![Версия релиза](https://img.shields.io/github/v/release/eminsk/pyapk?logo=github&label=Release&color=0969da)](https://github.com/eminsk/pyapk/releases)
-[![Версия PyPI](https://img.shields.io/pypi/v/pureapk?logo=pypi&logoColor=white&label=PyPI&color=0969da&v=1.15.4)](https://pypi.org/project/pureapk/)
+[![Версия PyPI](https://img.shields.io/pypi/v/pureapk?logo=pypi&logoColor=white&label=PyPI&color=0969da&v=1.15.5)](https://pypi.org/project/pureapk/)
 [![Версия Conda](https://img.shields.io/conda/vn/m_n_nik/pureapk?logo=anaconda&logoColor=white&label=Conda&color=44A833)](https://anaconda.org/m_n_nik/pureapk)
 [![Скачивания PyPI](https://img.shields.io/pypi/dm/pureapk.svg?style=flat&logo=pypi)](https://pypi.org/project/pureapk/)
 [![Debian / Ubuntu PPA](https://img.shields.io/badge/Debian%20%2F%20Ubuntu-APT%20PPA-E95420.svg?style=flat)](https://eminsk.github.io/ppa/)
@@ -86,7 +86,7 @@ uv add pureapk
 
 ### Установка готового универсального колеса прямо из GitHub Releases
 ```bash
-pip install https://github.com/eminsk/pyapk/releases/download/v1.15.4/pureapk-1.15.4-py3-none-any.whl
+pip install https://github.com/eminsk/pyapk/releases/download/v1.15.5/pureapk-1.15.5-py3-none-any.whl
 ```
 
 ### Установка в Ubuntu / Debian через официальный репозиторий APT (PPA)
@@ -98,7 +98,7 @@ curl -sS https://eminsk.github.io/ppa/setup.sh | sudo bash
 sudo apt install python3-pureapk
 
 # Либо установка готового пакета .deb напрямую
-sudo dpkg -i python3-pureapk_1.15.4-1_all.deb
+sudo dpkg -i python3-pureapk_1.15.5-1_all.deb
 ```
 
 ### Установка через Conda / Mamba / Pixi (Anaconda.org)
@@ -289,7 +289,7 @@ print(f"Извлечено {stats['extracted_so']} нативных библио
 - **BOM-безопасная AST-инъекция и логические пути `.pyc`**: Декодирует `main.py` через `utf-8-sig`, проверяет верхнеуровневый `import sitecustomize` через AST и передаёт логический `dfile` при компиляции байткода для чистых стектрейсов.
 - **Защита закрытия заставки**: Перехватывает `EventLoopBase.remove_android_splash()`, исключая сбой при переходе от сплеш-скрина к основному окну.
 
-### 12. Переопределение манифеста Kivy и Pygame, pure-Python шим SDL2 Pygame и фиксы Python 3.10+ (v1.15.4+)
+### 12. Переопределение манифеста Kivy и Pygame, pure-Python шим SDL2 Pygame и фиксы Python 3.10+ (v1.15.5+)
 
 Команды `pack-kivy` (`KivyAppHelper.pack_app()`) и `pack-pygame` (`PygameAppHelper.pack_app()`) поддерживают единый бинарный патчинг `AndroidManifest.xml` базового рантайма, упаковку зависимостей и запуск Pygame-игр на Kivy/SDL2 рантаймах без Android SDK:
 
@@ -307,7 +307,8 @@ pureapk pack-pygame ./my_game -o MyGame.apk --runtime-apk ./base_runtime.apk \
 ```
 
 - **Бинарный патч AXML манифеста и авто-определение Activity**: Переопределяет package name, заголовок приложения, `versionCode`, `versionName`, `minSdkVersion`, `targetSdkVersion`, `requestLegacyExternalStorage`, `usesCleartextTraffic`, `windowSoftInputMode`, видимость пакетов в `<queries>`, вычисленный `screenOrientation` (`--orientation` / `final_orient`), `<uses-permission>`, а также проверяет `classes*.dex` рантайма для точного выбора `PythonSDLActivity` или `PythonActivity`.
-- **Защита ориентации SDL2 и совместимость Python 3.10 (`v1.15.4+`)**: Автоматически пробрасывает `KIVY_ORIENTATION` и `SDL_HINT_ORIENTATION` в `sitecustomize.py`, добавляет бэкпорт `re.NOFLAG = 0` и настраивает `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` из встроенного `certifi`.
+- **Защита ориентации SDL2 и совместимость Python 3.10 (`v1.15.5+`)**: Автоматически пробрасывает `KIVY_ORIENTATION` и `SDL_HINT_ORIENTATION` в `sitecustomize.py`, добавляет бэкпорт `re.NOFLAG = 0` и настраивает `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` из встроенного `certifi`.
+- **Упаковка `assets/` и фильтрация скриптов сборки (`v1.15.5+`)**: Автоматически помещает каталог `assets/` не-WebView нативных Python-приложений внутрь `assets/private.tar` в формате USTAR для распаковки рантаймом p4a (сохраняя верхнеуровневые `private.tar`/`private.mp3`/`channel.txt`), а также исключает файлы `.bat`, `.cmd`, `.sh`, `.plist` и `.spec`.
 - **Pure-Python SDL2/Kivy шим Pygame (`pureapk._pygame_shim`)**: Автоматически помещает совместимую pure-Python реализацию `pygame` в `_applibs/pygame/` (`Surface`, `Rect`, `Color`, `draw`, `transform`, `font`, `image`, `event`, `display`, `mouse`, `key`, `mixer`, `math.Vector2`, `time.Clock`), если в рантайме отсутствует нативный модуль `pygame`.
 - **Автоупаковка зависимостей в `_applibs` (`--packages`)**: Копирует указанные pure-Python пакеты из окружения, игнорируя осиротевшие каталоги без `__init__.py`.
 - **Усиленные Android-прослойки (`--seed-android-shim`)**: Внедряет GC-безопасные `android.runnable`, `android.permissions`, `android.to_jint()`, `android.hide_presplash`, `android.set_system_bars_color(..., nav_color=...)`, `PythonJavaClass.__javacontext__ = "app"`, шим `exceptiongroup` и защиту `sitecustomize.py`.

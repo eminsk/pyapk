@@ -114,12 +114,21 @@ def test_cli_store_commands(tmp_path: Path) -> None:
     assert cli_main(["generate-keystore", "-o", str(ks), "--alias", "testalias", "--json"]) == 0
     assert ks.exists()
 
-    # 2. init-ios & pack-ipa
+    # 2. init-ios & pack-ipa (with modern options)
     ios_dir = tmp_path / "cli_ios"
     ipa_out = tmp_path / "cli_app.ipa"
-    assert cli_main(["init-ios", str(ios_dir), "--title", "CliIosApp", "--bundle-id", "com.test.ios"]) == 0
-    assert cli_main(["pack-ipa", str(ios_dir), "-o", str(ipa_out), "--title", "CliIosApp"]) == 0
+    assert cli_main(["init-ios", str(ios_dir), "--title", "CliIosApp", "--bundle-id", "com.test.ios", "--webview"]) == 0
+    assert (ios_dir / "index.html").is_file()
+    assert cli_main([
+        "pack-ipa", str(ios_dir), "-o", str(ipa_out),
+        "--title", "CliIosApp", "--version", "2.2.0", "--build-number", "9", "--min-ios", "16.0", "--allow-http",
+    ]) == 0
     assert ipa_out.exists()
+    cli_rep = AppleAppHelper.verify_ipa(ipa_out)
+    assert cli_rep["version"] == "2.2.0"
+    assert cli_rep["build_number"] == "9"
+    assert cli_rep["min_os_version"] == "16.0"
+    assert cli_rep["ats_allows_arbitrary_loads"] is True
 
     # 3. init-windows & pack-msix
     win_dir = tmp_path / "cli_win"
@@ -287,3 +296,113 @@ def test_ipa_signer_and_code_resources(tmp_path: Path) -> None:
     cli_csr = tmp_path / "cli.certSigningRequest"
     assert cli_main(["ipa-csr", "-o", str(cli_csr), "--email", "test@apple.com", "--json"]) == 0
     assert cli_csr.exists()
+
+
+def _make_minimal_macho64(cputype: int = 0x0100000C, signed: bool = True, encrypted: bool = False, lib: bytes = b"/System/Library/Frameworks/WebKit.framework/WebKit\x00") -> bytes:
+    """Constructs a minimal valid 64-bit Mach-O binary slice for pure-Python verification tests."""
+    import struct
+
+    cmds = bytearray()
+    ncmds = 0
+    # LC_LOAD_DYLIB (0x0C): cmd(4), cmdsize(4), name_offset(4=24), ts(4), cur_ver(4), compat_ver(4), name
+    padded_lib = lib + (b"\x00" * ((8 - len(lib) % 8) % 8))
+    lc_dylib_size = 24 + len(padded_lib)
+    cmds.extend(struct.pack("<6I", 0x0C, lc_dylib_size, 24, 2, 0x00010000, 0x00010000))
+    cmds.extend(padded_lib)
+    ncmds += 1
+    if encrypted:
+        cmds.extend(struct.pack("<5I", 0x2C, 20, 4096, 4096, 1))  # LC_ENCRYPTION_INFO_64 cryptid=1
+        cmds.extend(b"\x00\x00\x00\x00")
+        ncmds += 1
+    if signed:
+        cmds.extend(struct.pack("<4I", 0x1D, 16, 4096, 512))  # LC_CODE_SIGNATURE
+        ncmds += 1
+
+    hdr = struct.pack("<8I", 0xFEEDFACF, cputype, 0, 2, ncmds, len(cmds), 0x00200085, 0)
+    return hdr + bytes(cmds) + b"\x00" * 128
+
+
+def test_apple_macho_posix_permissions_and_profile_checks(tmp_path: Path) -> None:
+    import plistlib
+    from pureapk.signature import IPASigner
+
+    # 1. XML escaping + modern iOS Info.plist fields (UILaunchScreen, ATS, URL schemes)
+    plist_xml = AppleAppHelper.generate_info_plist(
+        bundle_id="com.acme.browser",
+        bundle_name="Pro & Safe <Browser>",
+        version="2.4.0",
+        build_number="42",
+        min_os_version="16.0",
+        ats_allows_arbitrary_loads=True,
+        url_schemes=["probrowser", "https"],
+        usage_descriptions={"NSCameraUsageDescription": "QR scanning"},
+    )
+    parsed = plistlib.loads(plist_xml.encode("utf-8"))
+    assert parsed["CFBundleDisplayName"] == "Pro & Safe <Browser>"
+    assert parsed["UILaunchScreen"] == {}
+    assert parsed["NSAppTransportSecurity"]["NSAllowsArbitraryLoads"] is True
+    assert parsed["CFBundleURLTypes"][0]["CFBundleURLSchemes"] == ["probrowser", "https"]
+    assert parsed["NSCameraUsageDescription"] == "QR scanning"
+
+    # 2. Mach-O executable + POSIX +x preservation across IPABuilder & IPASigner
+    ios_src = tmp_path / "WebBrowserApp"
+    AppleAppHelper.init_project(ios_src, app_name="WebBrowserApp", bundle_id="com.acme.web", version="2.0.0", webview=True)
+    assert (ios_src / "index.html").is_file()
+    macho_arm64 = _make_minimal_macho64(cputype=0x0100000C, signed=True, encrypted=False)
+    (ios_src / "WebBrowserApp").write_bytes(macho_arm64)
+
+    ipa_out = tmp_path / "WebBrowserApp.ipa"
+    b = IPABuilder(ipa_out, app_name="WebBrowserApp")
+    b.set_bundle_id("com.acme.web").set_version("2.1.0", "21").set_min_os("16.0").set_ats(True)
+    b.add_directory(ios_src)
+    b.build(sign=True)
+
+    rep = AppleAppHelper.verify_ipa(ipa_out)
+    assert rep["valid"] is True
+    assert rep["version"] == "2.1.0"
+    assert rep["build_number"] == "21"
+    assert rep["min_os_version"] == "16.0"
+    assert rep["launch_screen_configured"] is True
+    assert rep["executable_exists"] is True
+    assert rep["executable_mode_valid"] is True
+    assert rep["macho_info"]["is_macho"] is True
+    assert rep["macho_info"]["architectures"] == ["arm64"]
+    assert rep["macho_info"]["has_code_signature"] is True
+    assert rep["macho_info"]["is_encrypted"] is False
+    assert "WebKit" in rep["macho_info"]["linked_libraries"]
+
+    # Re-signing preserves +x mode and wildcard provisioning profile doesn't overwrite bundle_id with '*'
+    wild_prof = AppleAppHelper.generate_self_signed_profile(bundle_id="com.acme.*", app_name="WebBrowserApp", team_id="TEAM999999")
+    wild_path = tmp_path / "wild.mobileprovision"
+    wild_path.write_bytes(wild_prof)
+    resigned = tmp_path / "WebBrowserApp_resigned.ipa"
+    sres = IPASigner.sign_ipa(ipa_out, output_ipa=resigned, mobileprovision_path=wild_path)
+    assert sres["success"] is True
+    rep2 = AppleAppHelper.verify_ipa(resigned)
+    assert rep2["valid"] is True
+    assert rep2["bundle_id"] == "com.acme.web"
+    assert rep2["profile_bundle_match"] is True
+    assert rep2["executable_mode_valid"] is True
+
+    # 3. Expired profile & mismatched bundle ID detection
+    expired_prof = AppleAppHelper.generate_self_signed_profile(bundle_id="com.other.app", app_name="Other", validity_days=-10)
+    bad_prof = tmp_path / "expired.mobileprovision"
+    bad_prof.write_bytes(expired_prof)
+    bad_ipa = tmp_path / "Bad.ipa"
+    IPASigner.sign_ipa(ipa_out, output_ipa=bad_ipa, mobileprovision_path=bad_prof, bundle_id="com.acme.web")
+    bad_rep = AppleAppHelper.verify_ipa(bad_ipa)
+    assert bad_rep["valid"] is False
+    assert bad_rep["profile_bundle_match"] is False
+    assert any("expired" in iss.lower() for iss in bad_rep["issues"])
+    assert any("does not match" in iss.lower() for iss in bad_rep["issues"])
+
+    # 4. FairPlay encrypted binary rejection
+    enc_src = tmp_path / "EncApp"
+    AppleAppHelper.init_project(enc_src, app_name="EncApp", bundle_id="com.acme.enc")
+    (enc_src / "EncApp").write_bytes(_make_minimal_macho64(signed=True, encrypted=True))
+    enc_ipa = tmp_path / "Enc.ipa"
+    IPABuilder(enc_ipa, app_name="EncApp").set_bundle_id("com.acme.enc").add_directory(enc_src).build(sign=True)
+    enc_rep = AppleAppHelper.verify_ipa(enc_ipa)
+    assert enc_rep["valid"] is False
+    assert enc_rep["macho_info"]["is_encrypted"] is True
+    assert any("fairplay" in iss.lower() for iss in enc_rep["issues"])

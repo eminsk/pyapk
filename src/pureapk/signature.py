@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
 from pathlib import Path
 import plistlib
 import shutil
@@ -19,6 +20,68 @@ import struct
 import subprocess
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 import zipfile
+
+_MACHO_MAGICS = (
+    b"\xfe\xed\xfa\xce",  # MH_MAGIC
+    b"\xce\xfa\xed\xfe",  # MH_CIGAM
+    b"\xfe\xed\xfa\xcf",  # MH_MAGIC_64
+    b"\xcf\xfa\xed\xfe",  # MH_CIGAM_64
+    b"\xca\xfe\xba\xbe",  # FAT_MAGIC
+    b"\xbe\xba\xfe\xca",  # FAT_CIGAM
+)
+
+
+def find_openssl_binary() -> Optional[str]:
+    """Locates openssl executable in PATH or standard Windows install paths."""
+    found = shutil.which("openssl")
+    if found:
+        return found
+    for candidate in (
+        r"C:\Program Files\Git\usr\bin\openssl.exe",
+        r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
+        r"C:\Program Files (x86)\Git\usr\bin\openssl.exe",
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def ipa_entry_external_attr(
+    rel_path: str,
+    data: bytes,
+    executable_names: Sequence[str] = (),
+    orig_attr: int = 0,
+) -> int:
+    """Computes UNIX ZIP external_attr preserving executable bits (0o100755) for Mach-O/scripts."""
+    norm = rel_path.replace("\\", "/").lstrip("/")
+    base = norm.rsplit("/", 1)[-1]
+    orig_mode = (orig_attr >> 16) & 0xFFFF
+    is_exec = bool(orig_mode & 0o111)
+
+    if not is_exec:
+        exec_set = {x.replace("\\", "/").lstrip("/") for x in executable_names if x}
+        if norm in exec_set or base in exec_set:
+            is_exec = True
+        elif norm.endswith((".dylib", ".so", ".sh", ".command")):
+            is_exec = True
+        elif "/MacOS/" in f"/{norm}" and "/" not in norm.split("/MacOS/", 1)[-1]:
+            is_exec = True
+        elif norm.startswith("Frameworks/") and norm.count("/") == 2:
+            fw_dir, fw_bin = norm.split("/", 2)[1:]
+            if fw_dir.endswith(".framework") and fw_dir[:-10] == fw_bin:
+                is_exec = True
+        elif len(data) >= 4 and data[:4] in _MACHO_MAGICS:
+            # Distinguish Universal Mach-O from Java .class files for 0xCAFEBABE
+            if data[:4] == b"\xca\xfe\xba\xbe" and len(data) >= 8:
+                nfat = struct.unpack(">I", data[4:8])[0]
+                is_exec = 1 <= nfat <= 32
+            else:
+                is_exec = True
+        elif data.startswith(b"#!"):
+            is_exec = True
+
+    mode = 0o100755 if is_exec else 0o100644
+    return mode << 16
 
 # APK Signing Block Magic (16 bytes)
 APK_SIG_BLOCK_MAGIC = b"APK Sig Block 42"
@@ -694,7 +757,7 @@ class IPASigner:
         if not p.exists():
             return {"valid": False, "error": f"P12 file not found: {p12_path}"}
 
-        openssl_bin = shutil.which("openssl")
+        openssl_bin = find_openssl_binary()
         if openssl_bin:
             try:
                 cmd = [
@@ -732,14 +795,17 @@ class IPASigner:
         mobileprovision_path: Optional[Union[str, Path]] = None,
         bundle_id: Optional[str] = None,
         app_name: Optional[str] = None,
+        version: Optional[str] = None,
+        build_number: Optional[str] = None,
+        min_os_version: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Signs or re-signs an Apple iOS .ipa package.
 
         In-place or to a new destination:
         - Injects or updates embedded.mobileprovision
-        - Overrides bundle ID / display name in Info.plist if requested
+        - Overrides bundle ID / display name / version / MinimumOSVersion in Info.plist if requested
         - Generates Apple Code Signing Specification v2 _CodeSignature/CodeResources
-          with SHA-1 and SHA-256 digests
+          with SHA-1 and SHA-256 digests while preserving POSIX +x executable modes
         - Invokes zsign if available, otherwise completes with Pure Python Spec v2 signing
         """
         import io
@@ -758,8 +824,11 @@ class IPASigner:
         in_buf = io.BytesIO(ipa_bytes)
         in_zf = zipfile.ZipFile(in_buf, "r")
         entries: Dict[str, bytes] = {}
-        for name in in_zf.namelist():
-            entries[name] = in_zf.read(name)
+        orig_attrs: Dict[str, int] = {}
+        for zinfo in in_zf.infolist():
+            if not zinfo.is_dir():
+                entries[zinfo.filename] = in_zf.read(zinfo.filename)
+                orig_attrs[zinfo.filename] = zinfo.external_attr
         in_zf.close()
 
         payload_entries = [n for n in entries.keys() if n.startswith("Payload/") and ".app" in n]
@@ -783,6 +852,12 @@ class IPASigner:
         if app_name:
             plist_dict["CFBundleDisplayName"] = app_name
             plist_dict["CFBundleName"] = app_name
+        if version:
+            plist_dict["CFBundleShortVersionString"] = version
+        if build_number:
+            plist_dict["CFBundleVersion"] = str(build_number)
+        if min_os_version:
+            plist_dict["MinimumOSVersion"] = str(min_os_version)
 
         # 2. Handle provisioning profile
         prov_path = f"{prefix}embedded.mobileprovision"
@@ -793,7 +868,7 @@ class IPASigner:
             profile_info = AppleAppHelper.parse_provisioning_profile(p_bytes)
             if not bundle_id and profile_info.get("app_id"):
                 aid = str(profile_info["app_id"])
-                if "." in aid and not aid.endswith("*"):
+                if "." in aid and "*" not in aid:
                     clean_id = aid.split(".", 1)[-1]
                     plist_dict["CFBundleIdentifier"] = clean_id
         elif prov_path in entries:
@@ -810,8 +885,11 @@ class IPASigner:
         if pkginfo_path not in entries:
             entries[pkginfo_path] = b"APPL????"
 
-        # Write updated Info.plist back
-        entries[plist_path] = plistlib.dumps(plist_dict)
+        exec_name = str(plist_dict.get("CFBundleExecutable", ""))
+        exec_names = (exec_name,) if exec_name else ()
+
+        # Write updated Info.plist back (XML format for compatibility across tools)
+        entries[plist_path] = plistlib.dumps(plist_dict, fmt=plistlib.FMT_XML)
 
         # 4. Remove old signature files
         for k in list(entries.keys()):
@@ -826,6 +904,18 @@ class IPASigner:
         codesig_bytes = AppleAppHelper.generate_code_resources(bundle_files)
         entries[f"{prefix}_CodeSignature/CodeResources"] = codesig_bytes
 
+        def _write_ipa_zip(dest_path: Path) -> None:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(dest_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for arc, data in sorted(entries.items()):
+                    rel = arc[len(prefix):] if arc.startswith(prefix) else arc
+                    zinfo = zipfile.ZipInfo(arc)
+                    zinfo.compress_type = zipfile.ZIP_DEFLATED
+                    zinfo.external_attr = ipa_entry_external_attr(
+                        rel, data, executable_names=exec_names, orig_attr=orig_attrs.get(arc, 0)
+                    )
+                    zf.writestr(zinfo, data)
+
         # 6. Check for zsign if p12 is provided
         p12_info = None
         if p12_path:
@@ -835,12 +925,7 @@ class IPASigner:
                 import tempfile
                 with tempfile.TemporaryDirectory() as tmp_d:
                     tmp_in = Path(tmp_d) / "pre.ipa"
-                    with zipfile.ZipFile(tmp_in, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                        for arc, data in sorted(entries.items()):
-                            info = zipfile.ZipInfo(arc)
-                            info.compress_type = zipfile.ZIP_DEFLATED
-                            info.external_attr = 0o644 << 16
-                            zf.writestr(info, data)
+                    _write_ipa_zip(tmp_in)
                     z_cmd = [
                         zsign_bin, "-k", str(p12_path),
                         "-m", str(mobileprovision_path),
@@ -865,13 +950,7 @@ class IPASigner:
                         }
 
         # 7. Write pure Python signed IPA
-        target_out.parent.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(target_out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for arc, data in sorted(entries.items()):
-                info = zipfile.ZipInfo(arc)
-                info.compress_type = zipfile.ZIP_DEFLATED
-                info.external_attr = 0o644 << 16
-                zf.writestr(info, data)
+        _write_ipa_zip(target_out)
 
         return {
             "success": True,

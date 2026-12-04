@@ -851,12 +851,16 @@ def _pack_framework_project(
         arsc_bytes: Optional[bytes] = None
         private_tar_bytes: Optional[bytes] = None
         added_dex_entries = set()
+        has_webview_bridge_dex = False
         for entry in src.iterdir():
             if entry.is_file():
                 if entry.name == "resources.arsc":
                     arsc_bytes = entry.read_bytes()
                 elif entry.name.endswith(".dex"):
-                    builder.add_file(entry, entry.name)
+                    raw_dex = entry.read_bytes()
+                    if b"BridgeWebViewClient" in raw_dex:
+                        has_webview_bridge_dex = True
+                    builder.add_bytes(entry.name, raw_dex)
                     added_dex_entries.add(entry.name)
 
         if rt_dir:
@@ -864,15 +868,29 @@ def _pack_framework_project(
                 arsc_bytes = (rt_dir / "resources.arsc").read_bytes()
             for entry in sorted(rt_dir.glob("classes*.dex")):
                 if entry.name not in added_dex_entries:
-                    builder.add_file(entry, entry.name)
+                    raw_dex = entry.read_bytes()
+                    if b"BridgeWebViewClient" in raw_dex:
+                        has_webview_bridge_dex = True
+                    builder.add_bytes(entry.name, raw_dex)
                     added_dex_entries.add(entry.name)
         elif rt_zf:
             if arsc_bytes is None and "resources.arsc" in rt_zf.namelist():
                 arsc_bytes = rt_zf.read("resources.arsc")
             for name in sorted(rt_zf.namelist()):
                 if "/" not in name and name.startswith("classes") and name.endswith(".dex") and name not in added_dex_entries:
-                    builder.add_bytes(name, rt_zf.read(name))
+                    raw_dex = rt_zf.read(name)
+                    if b"BridgeWebViewClient" in raw_dex:
+                        has_webview_bridge_dex = True
+                    builder.add_bytes(name, raw_dex)
                     added_dex_entries.add(name)
+
+        # Auto-seed multi-dex WebViewClient/WebChromeClient bridge when bundling native runtime
+        if (has_native_so or is_webview) and not has_webview_bridge_dex and added_dex_entries:
+            from pureapk._webview_dex import build_webview_bridge_dex, next_free_dex_filename
+
+            dex_slot = next_free_dex_filename(added_dex_entries)
+            builder.add_bytes(dex_slot, build_webview_bridge_dex("org.pureapk.webkit"))
+            added_dex_entries.add(dex_slot)
 
         # 4. Custom assets (assets/ -> APK assets/ for WebView/skeleton, and into private.tar for native Python apps)
         assets_dir = src / "assets"
@@ -1118,22 +1136,38 @@ def _pack_framework_project(
             rt_zf.close()
 
 
-def _runtime_contains_pygame(runtime_apk: Union[str, Path]) -> bool:
-    """Quickly checks whether a runtime APK/directory provides native/bundled pygame."""
+def _runtime_contains_tokens(runtime_apk: Union[str, Path], tokens: Sequence[str]) -> bool:
+    """Checks whether a runtime APK/directory contains any filename matching tokens."""
     import zipfile
 
     rt_p = Path(runtime_apk)
+    toks = tuple(t.lower() for t in tokens)
     try:
         if rt_p.is_dir():
-            for p in rt_p.rglob("*pygame*"):
-                return True
+            for p in rt_p.rglob("*"):
+                low = p.name.lower()
+                if any(t in low for t in toks):
+                    return True
             return False
         if rt_p.is_file():
             with zipfile.ZipFile(rt_p, "r") as zf:
-                return any("pygame" in name.lower() for name in zf.namelist())
+                for name in zf.namelist():
+                    low = name.lower()
+                    if any(t in low for t in toks):
+                        return True
     except Exception:
         pass
     return False
+
+
+def _runtime_contains_pygame(runtime_apk: Union[str, Path]) -> bool:
+    """Quickly checks whether a runtime APK/directory provides native/bundled pygame."""
+    return _runtime_contains_tokens(runtime_apk, ("pygame",))
+
+
+def _runtime_contains_qt(runtime_apk: Union[str, Path]) -> bool:
+    """Checks whether a runtime APK/directory provides native Qt for Android libraries."""
+    return _runtime_contains_tokens(runtime_apk, ("libqt6core", "libqt5core", "qtforandroid", "pyside6", "pyqt6"))
 
 
 def _resolve_runtime_launcher_activity(runtime_apk: Union[str, Path]) -> Optional[str]:
@@ -1154,6 +1188,8 @@ def _resolve_runtime_launcher_activity(runtime_apk: Union[str, Path]) -> Optiona
                         dex_classes.update(DexBuilder.extract_class_names(zf.read(n)))
     except Exception:
         return None
+    if "org.qtproject.qt.android.bindings.QtActivity" in dex_classes:
+        return "org.qtproject.qt.android.bindings.QtActivity"
     if "org.renpy.android.PythonSDLActivity" in dex_classes:
         return "org.renpy.android.PythonSDLActivity"
     if "org.kivy.android.PythonActivity" in dex_classes:
@@ -1218,7 +1254,7 @@ def _pack_mobile_python_app(
                 if resolved_rt is not None:
                     runtime_apk = resolved_rt
 
-    # Auto-seed SDL2/Kivy-backed pure-Python pygame shim when runtime lacks native pygame
+    # Auto-seed SDL2/Kivy-backed pure-Python pygame or Qt/QtWebEngine shims when runtime lacks native bindings
     has_pkg_pygame = any(p.strip().lower().replace("-", "_").startswith("pygame") for p in (packages or ()))
     has_local_pygame = (orig_src / "pygame").is_dir() or (orig_src / "_applibs" / "pygame").is_dir()
     needs_pygame_shim = (
@@ -1235,10 +1271,32 @@ def _pack_mobile_python_app(
             file=_sys.stderr,
         )
 
+    has_local_qt = any((orig_src / "_applibs" / q).is_dir() for q in ("PyQt6", "PySide6", "PyQt5", "PySide2"))
+    needs_qt_shim = (
+        framework_name in ("pyside", "pyqt")
+        and runtime_apk is not None
+        and not skeleton
+        and not has_local_qt
+        and not _runtime_contains_qt(runtime_apk)
+    )
+    if needs_qt_shim and os.environ.get("PYTEST_CURRENT_TEST") is None:
+        print(
+            "INFO: Runtime APK lacks native Qt libraries; seeding pureapk Qt6/QtWebEngine Android WebView bridge.",
+            file=_sys.stderr,
+        )
+
+    needs_qt_entry_bridge = (
+        framework_name in ("pyside", "pyqt")
+        and runtime_apk is not None
+        and not skeleton
+        and not (orig_src / "main.py").is_file()
+        and (orig_src / "app.py").is_file()
+    )
+
     # Stage into an isolated temp copy only when dependencies/shim need bundling without mutating orig_src
     tmp_stage_ctx = None
     src = orig_src
-    if packages or seed_android_shim or needs_pygame_shim:
+    if packages or seed_android_shim or needs_pygame_shim or needs_qt_shim or needs_qt_entry_bridge:
         tmp_stage_ctx = tempfile.TemporaryDirectory()
         src = Path(tmp_stage_ctx.name) / "app_stage"
         _shutil.copytree(
@@ -1259,12 +1317,21 @@ def _pack_mobile_python_app(
             ),
         )
         applibs = src / "_applibs"
-        if seed_android_shim:
+        if seed_android_shim or needs_qt_shim:
             KivyAppHelper.ensure_android_shim(applibs)
         if needs_pygame_shim:
             from pureapk._pygame_shim import ensure_pygame_shim
 
             ensure_pygame_shim(applibs)
+        if needs_qt_shim:
+            from pureapk._qt_shim import ensure_qt_shim
+
+            ensure_qt_shim(applibs)
+        if needs_qt_entry_bridge and not (src / "main.py").is_file():
+            (src / "main.py").write_text(
+                "import runpy\nrunpy.run_module('app', run_name='__main__')\n",
+                encoding="utf-8",
+            )
         if packages:
             KivyAppHelper.bundle_packages(applibs, packages, site_packages=site_packages)
     elif (orig_src / "_applibs").is_dir():
@@ -1435,8 +1502,8 @@ def _pack_mobile_python_app(
                     target_sdk=eff_tgt,
                     request_legacy_external_storage=eff_legacy,
                     orientation=final_orient,
-                    uses_cleartext_traffic=xml_cleartext,
-                    window_soft_input_mode=xml_soft_input,
+                    uses_cleartext_traffic=(True if (xml_cleartext is None and framework_name == "pyside") else xml_cleartext),
+                    window_soft_input_mode=(xml_soft_input or ("adjustResize" if framework_name == "pyside" else None)),
                     queries_packages=xml_queries_pkgs or None,
                 )
             builder.add_bytes("AndroidManifest.xml", raw_m)
@@ -1485,6 +1552,13 @@ def _pack_mobile_python_app(
                 if rt_act == "org.kivy.android.PythonActivity":
                     manifest_str = manifest_str.replace(
                         "org.renpy.android.PythonSDLActivity",
+                        "org.kivy.android.PythonActivity",
+                    )
+            elif runtime_apk and framework_name in ("pyside", "pyqt"):
+                rt_act = _resolve_runtime_launcher_activity(runtime_apk)
+                if rt_act == "org.kivy.android.PythonActivity":
+                    manifest_str = manifest_str.replace(
+                        "org.qtproject.qt.android.bindings.QtActivity",
                         "org.kivy.android.PythonActivity",
                     )
             builder.add_bytes("AndroidManifest.xml", manifest_str.encode("utf-8"))
@@ -3313,207 +3387,175 @@ class WebViewAppHelper:
 
 class PySideAppHelper:
 
-    """Helper utilities and template generators for Qt for Android (PySide6 / PyQt6) applications."""
-
-
+    """Helper utilities and template generators for Qt for Android (PySide6 / PyQt6) browser & desktop applications."""
 
     __slots__ = ()
 
+    @staticmethod
+    def ensure_qt_shim(applibs_dir: Union[str, Path]) -> bool:
+        """Populates pure-Python PyQt6 / PySide6 / PyQt5 / PySide2 + QtWebEngine Android WebView modules."""
+        from pureapk._qt_shim import ensure_qt_shim as _seed
 
+        return _seed(applibs_dir)
 
     @staticmethod
+    def ensure_runtime(
+        cache_dir: Optional[Union[str, Path]] = None,
+        download: bool = True,
+    ) -> Optional[Path]:
+        """Resolves a Qt runtime APK or falls back to the base Kivy/SDL2 Android Python runtime."""
+        env_qt = os.environ.get("PUREAPK_PYSIDE_RUNTIME_APK") or os.environ.get("PUREAPK_QT_RUNTIME_APK")
+        if env_qt:
+            p = Path(env_qt)
+            if p.exists():
+                return p
+        base_cache = Path(cache_dir) if cache_dir else (Path.home() / ".pureapk" / "runtime")
+        cached_qt = base_cache / "pyside-runtime-py310.apk"
+        if cached_qt.is_file() and cached_qt.stat().st_size > 1_000_000:
+            return cached_qt
+        return KivyAppHelper.ensure_runtime(cache_dir=cache_dir, download=download)
 
+    @staticmethod
     def generate_manifest_xml(
-
         package_name: str,
-
         app_title: str,
-
         version_code: int = 1,
-
         version_name: str = "0.1",
-
         orientation: str = "unspecified",
         has_icon: bool = False,
+        uses_cleartext_traffic: bool = True,
+        window_soft_input_mode: str = "adjustResize",
     ) -> str:
-
         icon_attr = '\n        android:icon="@mipmap/ic_launcher"' if has_icon else ""
+        cleartext_attr = '\n        android:usesCleartextTraffic="true"' if uses_cleartext_traffic else ""
+        soft_attr = f'\n            android:windowSoftInputMode="{window_soft_input_mode}"' if window_soft_input_mode else ""
         return f"""<?xml version="1.0" encoding="utf-8"?>
-
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-
     package="{package_name}"
-
     android:versionCode="{version_code}"
-
     android:versionName="{version_name}">
 
-
-
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="34" />
-
     <uses-permission android:name="android.permission.INTERNET" />
-
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-feature android:glEsVersion="0x00020000" android:required="true" />
 
-
-
     <application
-
-        android:label="{app_title}"
-
-        {icon_attr}
-
+        android:label="{app_title}"{icon_attr}{cleartext_attr}
         android:hardwareAccelerated="true">
-
         <activity
-
             android:name="org.qtproject.qt.android.bindings.QtActivity"
-
             android:label="{app_title}"
-
-            android:screenOrientation="{orientation}"
-
-            android:configChanges="orientation|screenSize"
-
+            android:screenOrientation="{orientation}"{soft_attr}
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize"
             android:exported="true">
-
             <intent-filter>
-
                 <action android:name="android.intent.action.MAIN" />
-
                 <category android:name="android.intent.category.LAUNCHER" />
-
             </intent-filter>
-
             <meta-data android:name="android.app.lib_name" android:value="main" />
-
         </activity>
-
     </application>
-
 </manifest>
-
 """
 
-
-
     @staticmethod
-
     def init_project(target_dir: Union[str, Path], title: str = "PySide App") -> None:
-
         path = Path(target_dir)
-
         path.mkdir(parents=True, exist_ok=True)
-
         main_py = path / "main.py"
-
         if not main_py.exists():
-
             main_py.write_text(
-
                 "import sys\n"
-
                 "try:\n"
-
-                "    from PySide6.QtWidgets import QApplication, QLabel, QMainWindow\n"
-
+                "    from PySide6.QtCore import QUrl\n"
+                "    from PySide6.QtWidgets import QApplication, QMainWindow, QVBoxLayout, QHBoxLayout, QLineEdit, QPushButton, QWidget\n"
+                "    from PySide6.QtWebEngineWidgets import QWebEngineView\n"
                 "except ImportError:\n"
-
-                "    from PyQt6.QtWidgets import QApplication, QLabel, QMainWindow\n\n"
-
+                "    from PyQt6.QtCore import QUrl\n"
+                "    from PyQt6.QtWidgets import QApplication, QMainWindow, QVBoxLayout, QHBoxLayout, QLineEdit, QPushButton, QWidget\n"
+                "    from PyQt6.QtWebEngineWidgets import QWebEngineView\n\n"
                 "class MainWindow(QMainWindow):\n"
-
                 "    def __init__(self):\n"
-
                 "        super().__init__()\n"
-
                 f"        self.setWindowTitle('{title}')\n"
-
-                f"        label = QLabel('Hello from {title} (Qt for Android)!', self)\n"
-
-                "        self.setCentralWidget(label)\n\n"
-
+                "        root = QWidget()\n"
+                "        vbox = QVBoxLayout(root)\n"
+                "        bar = QHBoxLayout()\n"
+                "        self.url_bar = QLineEdit('https://example.com')\n"
+                "        btn_go = QPushButton('Go')\n"
+                "        bar.addWidget(self.url_bar, 1)\n"
+                "        bar.addWidget(btn_go)\n"
+                "        self.web = QWebEngineView()\n"
+                "        btn_go.clicked.connect(lambda: self.web.load(QUrl.fromUserInput(self.url_bar.text())))\n"
+                "        self.url_bar.returnPressed.connect(lambda: self.web.load(QUrl.fromUserInput(self.url_bar.text())))\n"
+                "        vbox.addLayout(bar)\n"
+                "        vbox.addWidget(self.web, 1)\n"
+                "        self.setCentralWidget(root)\n"
+                "        self.web.load(QUrl('https://example.com'))\n\n"
                 "if __name__ == '__main__':\n"
-
                 "    app = QApplication(sys.argv)\n"
-
                 "    win = MainWindow()\n"
-
                 "    win.show()\n"
-
                 "    sys.exit(app.exec())\n",
-
                 encoding="utf-8",
-
             )
 
-
-
     @staticmethod
-
     def pack_app(
-
         source_dir: Union[str, Path],
-
         output_apk: Union[str, Path],
-
-        package_name: str = "org.qtproject.pysideapp",
-
-        app_title: str = "PySide App",
-
+        package_name: Optional[str] = None,
+        app_title: Optional[str] = None,
         release: bool = False,
-
         channel: Optional[str] = None,
-        keystore: Optional[Union[str, Path]] = None, password: str = "", alias: Optional[str] = None) -> None:
-
-        from pureapk.builder import APKBuilder
-
-        from pureapk.stores import ReleaseHelper
-
-        src = Path(source_dir)
-
-        has_icon = False
-        res_dir = src / "res"
-        if res_dir.is_dir():
-            for _, _, files in os.walk(res_dir):
-                if any(f.startswith("ic_launcher") or f.endswith((".png", ".webp")) for f in files):
-                    has_icon = True
-                    break
-
-        builder = APKBuilder(
+        orientation: Optional[str] = None,
+        keystore: Optional[Union[str, Path]] = None,
+        password: str = "",
+        alias: Optional[str] = None,
+        runtime_apk: Optional[Union[str, Path]] = None,
+        skeleton: bool = False,
+        *,
+        version_code: Optional[int] = None,
+        version_name: Optional[str] = None,
+        permissions: Optional[Sequence[str]] = None,
+        request_legacy_external_storage: Optional[bool] = None,
+        min_sdk: Optional[int] = None,
+        target_sdk: Optional[int] = None,
+        packages: Optional[Sequence[str]] = None,
+        seed_android_shim: bool = False,
+        site_packages: Optional[Union[str, Path]] = None,
+    ) -> None:
+        """Packages a Qt (PySide6 / PyQt6) project into a standard Android APK with WebView support."""
+        _pack_mobile_python_app(
+            source_dir,
             output_apk,
-            auto_axml=True,
-            auto_dex=True,
-            auto_resources=True,
-            sign=True,
-            compile_py=True,
-            keystore_path=keystore,
-            keystore_password=password,
-            key_alias=alias or ("release" if (release or keystore) else "androiddebugkey"),
+            default_title=app_title or "PySide App",
+            default_pkg=package_name or "org.qtproject.pysideapp",
+            default_orient="unspecified",
+            manifest_fn=PySideAppHelper.generate_manifest_xml,
+            runtime_resolver=PySideAppHelper.ensure_runtime,
+            framework_name="pyside",
+            package_name=package_name,
+            app_title=app_title,
+            release=release,
+            channel=channel,
+            orientation=orientation,
+            keystore=keystore,
+            password=password,
+            alias=alias,
+            runtime_apk=runtime_apk,
+            skeleton=skeleton,
+            version_code=version_code,
+            version_name=version_name,
+            permissions=permissions,
+            request_legacy_external_storage=request_legacy_external_storage,
+            min_sdk=min_sdk,
+            target_sdk=target_sdk,
+            packages=packages,
+            seed_android_shim=seed_android_shim,
+            site_packages=site_packages,
         )
-
-        manifest_path = src / "AndroidManifest.xml"
-
-        if manifest_path.exists():
-
-            builder.add_file(manifest_path, "AndroidManifest.xml")
-
-        else:
-
-            manifest_str = PySideAppHelper.generate_manifest_xml(package_name or "org.qtproject.example", app_title, has_icon=has_icon)
-
-            if release:
-
-                manifest_str = ReleaseHelper.sanitize_manifest_for_release(manifest_str)
-
-            builder.add_bytes("AndroidManifest.xml", manifest_str.encode("utf-8"))
-
-
-
-        _pack_framework_project(builder, src, channel=channel)
-
-        builder.build()
 
 
 

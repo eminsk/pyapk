@@ -121,11 +121,21 @@ def cmd_verify(args: argparse.Namespace) -> int:
         else:
             print(f"Apple iOS IPA Package: {res['ipa_name']}")
             print(f"  Valid Integrity: {res['valid']}")
-            print(f"  App Name:        {res['app_name'] or 'N/A'}")
+            print(f"  App Name:        {res.get('display_name') or res['app_name'] or 'N/A'}")
             print(f"  Bundle ID:       {res['bundle_id'] or 'N/A'}")
-            print(f"  Version:         {res['version'] or 'N/A'}")
+            print(f"  Version:         {res['version'] or 'N/A'} (build {res.get('build_number', '1')})")
             print(f"  Minimum iOS:     {res['min_os_version'] or 'N/A'}")
+            print(f"  Launch Screen:   {res.get('launch_screen_configured', False)} (UILaunchScreen)")
             print(f"  PkgInfo Header:  {res['has_pkginfo']}")
+            if res.get("executable_exists"):
+                macho = res.get("macho_info") or {}
+                archs = ", ".join(macho.get("architectures") or []) or "Non-Mach-O"
+                print(
+                    f"  Executable:      {res.get('executable_name')} "
+                    f"(+x={res.get('executable_mode_valid', False)}, archs={archs}, "
+                    f"LC_CODE_SIGNATURE={macho.get('has_code_signature', False)}, "
+                    f"FairPlay={macho.get('is_encrypted', False)})"
+                )
             print(f"  CodeResources:   {res.get('has_code_resources', False)} (Apple Spec v2)")
             print(f"  Signature Valid: {res.get('signature_valid', False)}")
             if res.get("profile_info"):
@@ -134,6 +144,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 print(f"  Team:            {pinfo.get('team_identifier') or 'N/A'} ({pinfo.get('team_name') or 'N/A'})")
                 print(f"  Expires:         {pinfo.get('expiration_date') or 'N/A'} (Expired: {pinfo.get('is_expired')})")
             print(f"  Sideload Ready:  {res['sideload_ready']} (AltStore / Sideloadly / Scarlet / TrollStore)")
+            if res.get("warnings"):
+                print(f"  Warnings:        {'; '.join(res['warnings'])}")
             if res["issues"]:
                 print(f"  Issues Detected: {'; '.join(res['issues'])}")
         return 0 if res["valid"] else 1
@@ -521,20 +533,7 @@ def cmd_init_pyside(args: argparse.Namespace) -> int:
 
 def cmd_pack_pyside(args: argparse.Namespace) -> int:
     from pureapk.frameworks import PySideAppHelper
-    rel_mode = "release" if getattr(args, "release", False) else "debug"
-    PySideAppHelper.pack_app(
-        args.source_dir,
-        args.output,
-        package_name=getattr(args, "package", None),
-        app_title=args.title,
-        release=getattr(args, "release", False),
-        channel=getattr(args, "channel", None),
-        keystore=getattr(args, "keystore", None),
-        password=getattr(args, "password", ""),
-        alias=getattr(args, "alias", None),
-    )
-    print(f"Successfully packaged PySide/Qt APK ({rel_mode}): {args.output}")
-    return 0
+    return _pack_mobile_framework_cli(args, PySideAppHelper, "PySide/Qt")
 
 
 def cmd_pack_aab(args: argparse.Namespace) -> int:
@@ -548,7 +547,14 @@ def cmd_pack_aab(args: argparse.Namespace) -> int:
 
 def cmd_init_ios(args: argparse.Namespace) -> int:
     from pureapk.stores import AppleAppHelper
-    AppleAppHelper.init_project(args.target_dir, app_name=args.title, bundle_id=args.bundle_id)
+    AppleAppHelper.init_project(
+        args.target_dir,
+        app_name=args.title,
+        bundle_id=args.bundle_id,
+        version=getattr(args, "version", "1.0.0"),
+        min_os_version=getattr(args, "min_ios", "15.0"),
+        webview=getattr(args, "webview", False),
+    )
     print(f"Successfully initialized Apple iOS project in: {args.target_dir}")
     return 0
 
@@ -558,10 +564,26 @@ def cmd_pack_ipa(args: argparse.Namespace) -> int:
     builder = IPABuilder(args.output, app_name=args.title)
     if getattr(args, "bundle_id", None):
         builder.set_bundle_id(args.bundle_id)
+    if getattr(args, "version", None) or getattr(args, "build_number", None):
+        builder.set_version(getattr(args, "version", None) or "1.0.0", getattr(args, "build_number", None))
+    if getattr(args, "min_ios", None):
+        builder.set_min_os(args.min_ios)
+    if getattr(args, "allow_http", False):
+        builder.set_ats(True)
     if getattr(args, "profile", None):
         builder.set_provisioning_profile(args.profile)
     builder.add_directory(args.source_dir)
     builder.build(sign=getattr(args, "sign", True))
+    if getattr(args, "p12", None):
+        from pureapk.signature import IPASigner
+        IPASigner.sign_ipa(
+            args.output,
+            p12_path=args.p12,
+            p12_password=getattr(args, "password", ""),
+            mobileprovision_path=getattr(args, "profile", None),
+            bundle_id=getattr(args, "bundle_id", None),
+            app_name=args.title,
+        )
     print(f"Successfully packaged Apple App Store IPA: {args.output}")
     return 0
 
@@ -1071,15 +1093,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # pack-pyside / pack-pyqt
     p_pack_pyside = subparsers.add_parser("pack-pyside", aliases=["pack-pyqt"], help="Pack a PySide6 / PyQt6 Qt project into an APK")
-    p_pack_pyside.add_argument("source_dir", help="PySide / PyQt project folder")
-    p_pack_pyside.add_argument("-o", "--output", required=True, help="Output APK filename")
-    p_pack_pyside.add_argument("-p", "--package", help="Android package name (e.g. com.example.app)")
-    p_pack_pyside.add_argument("--title", default="PySide App", help="App title")
-    p_pack_pyside.add_argument("--release", action="store_true", help="Build release-ready APK (strip debuggable flags)")
-    p_pack_pyside.add_argument("--channel", help="Distribution store channel tag (e.g. huawei, xiaomi, oppo, vivo, tencent, rustore)")
-    p_pack_pyside.add_argument("--keystore", help="Path to release keystore or signing profile")
-    p_pack_pyside.add_argument("--password", default="", help="Keystore password")
-    p_pack_pyside.add_argument("--alias", help="Key alias in keystore")
+    _add_mobile_pack_options(p_pack_pyside, "PySide/Qt", "PySide App")
 
     # pack-aab (Google Play Console)
     p_pack_aab = subparsers.add_parser("pack-aab", help="Build Google Play Android App Bundle (.aab)")
@@ -1091,6 +1105,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_init_ios.add_argument("target_dir", help="Target iOS project folder")
     p_init_ios.add_argument("--title", default="MyIOSApp", help="App display name")
     p_init_ios.add_argument("--bundle-id", default="com.example.app", help="Apple CFBundleIdentifier")
+    p_init_ios.add_argument("--version", default="1.0.0", help="CFBundleShortVersionString")
+    p_init_ios.add_argument("--min-ios", default="15.0", help="MinimumOSVersion (default: 15.0)")
+    p_init_ios.add_argument("--webview", action="store_true", help="Scaffold WKWebView / HTML5 hybrid entrypoint + ATS")
 
     # pack-ipa (Apple App Store)
     p_pack_ipa = subparsers.add_parser("pack-ipa", help="Pack an Apple App Store IPA package")
@@ -1098,7 +1115,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack_ipa.add_argument("-o", "--output", required=True, help="Output .ipa filename")
     p_pack_ipa.add_argument("--title", default="PayloadApp", help="App executable / bundle title")
     p_pack_ipa.add_argument("--bundle-id", help="Apple CFBundleIdentifier")
+    p_pack_ipa.add_argument("--version", help="CFBundleShortVersionString")
+    p_pack_ipa.add_argument("--build-number", help="CFBundleVersion")
+    p_pack_ipa.add_argument("--min-ios", help="MinimumOSVersion (e.g. 15.0)")
+    p_pack_ipa.add_argument("--allow-http", action="store_true", help="Enable NSAllowsArbitraryLoads in NSAppTransportSecurity")
     p_pack_ipa.add_argument("--profile", help="Path to .mobileprovision file")
+    p_pack_ipa.add_argument("--p12", help="Optional path to .p12 certificate for signing")
+    p_pack_ipa.add_argument("--password", default="", help="Password for .p12 certificate")
     p_pack_ipa.add_argument("--no-sign", action="store_false", dest="sign", help="Skip CodeResources generation")
 
     # sign-ipa / ipa-sign (Apple iOS IPA signing & sideloading)

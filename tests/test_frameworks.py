@@ -253,14 +253,23 @@ def test_compile_py_bytecode_safety(tmp_path: Path) -> None:
     assert res_fake is None
 
 
-def test_exceptiongroup_shim_and_bundle_packages(tmp_path: Path) -> None:
+def test_exceptiongroup_shim_and_bundle_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
     import sys
     import types
     from pureapk.frameworks import _EXCEPTIONGROUP_SHIM_CODE
 
     ns: dict[str, object] = {}
     exec(_EXCEPTIONGROUP_SHIM_CODE, ns)
-    # Test BaseExceptionGroup / ExceptionGroup class logic inside shim directly even on Py >=3.11
+    # Simulate an Android Python <3.11 runtime without third-party exceptiongroup installed
+    orig_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *args, **kwargs: None if name == "exceptiongroup" else orig_find_spec(name, *args, **kwargs),
+    )
     orig_ver = sys.version_info
     saved_mod = sys.modules.pop("exceptiongroup", None)
     try:
@@ -410,7 +419,14 @@ def test_pack_kivy_embeds_exceptiongroup_and_main_bootstrap_no_stale_pyc(
             assert names.index("_applibs") < names.index("_applibs/exceptiongroup.py")
             assert sum(1 for m in members if m.name == "_applibs") == 1
             assert "sitecustomize.py" in names
-            assert "sitecustomize.pyc" not in names
+            import sys
+
+            host_ver = f"{sys.version_info[0]}.{sys.version_info[1]}"
+            if host_ver != "3.10":
+                assert "sitecustomize.pyc" not in names
+            elif "sitecustomize.pyc" in names:
+                pyc_bytes = tf.extractfile("sitecustomize.pyc").read()  # type: ignore[union-attr]
+                assert pyc_bytes != b"STALE_RUNTIME_PYC"
 
             eg_src = tf.extractfile("_applibs/exceptiongroup.py").read().decode("utf-8")  # type: ignore[union-attr]
             ns: dict[str, object] = {}

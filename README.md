@@ -8,7 +8,7 @@
 [ 🇬🇧 English Documentation ](https://github.com/eminsk/pyapk#readme) | [ 🇷🇺 Документация на русском ](https://github.com/eminsk/pyapk/blob/main/README_RU.md)
 
 [![GitHub Release](https://img.shields.io/github/v/release/eminsk/pyapk?logo=github&label=Release&color=0969da)](https://github.com/eminsk/pyapk/releases)
-[![PyPI Version](https://img.shields.io/pypi/v/pureapk?logo=pypi&logoColor=white&label=PyPI&color=0969da&v=1.15.2)](https://pypi.org/project/pureapk/)
+[![PyPI Version](https://img.shields.io/pypi/v/pureapk?logo=pypi&logoColor=white&label=PyPI&color=0969da&v=1.15.3)](https://pypi.org/project/pureapk/)
 [![Conda Version](https://img.shields.io/conda/vn/m_n_nik/pureapk?logo=anaconda&logoColor=white&label=Conda&color=44A833)](https://anaconda.org/m_n_nik/pureapk)
 [![PyPI Downloads](https://img.shields.io/pypi/dm/pureapk.svg?style=flat&logo=pypi)](https://pypi.org/project/pureapk/)
 [![Debian / Ubuntu PPA](https://img.shields.io/badge/Debian%20%2F%20Ubuntu-APT%20PPA-E95420.svg?style=flat)](https://eminsk.github.io/ppa/)
@@ -86,7 +86,7 @@ uv add pureapk
 
 ### Install Pre-Built Universal Wheel Directly from GitHub
 ```bash
-pip install https://github.com/eminsk/pyapk/releases/download/v1.15.2/pureapk-1.15.2-py3-none-any.whl
+pip install https://github.com/eminsk/pyapk/releases/download/v1.15.3/pureapk-1.15.3-py3-none-any.whl
 ```
 
 ### Ubuntu / Debian (Official APT PPA)
@@ -98,7 +98,7 @@ curl -sS https://eminsk.github.io/ppa/setup.sh | sudo bash
 sudo apt install python3-pureapk
 
 # Or install standalone .deb package directly
-sudo dpkg -i python3-pureapk_1.15.2-1_all.deb
+sudo dpkg -i python3-pureapk_1.15.3-1_all.deb
 ```
 
 ### Conda / Mamba / Pixi (Anaconda.org)
@@ -289,7 +289,7 @@ Standard Kivy applications often crash or mis-scale (`dp()` returning negative v
 - **BOM-Safe AST Bootstrap & Logical `.pyc` Paths**: Strips UTF-8 BOMs (`utf-8-sig`) and checks top-level `import sitecustomize` via Python AST before bootstrap injection, while preserving logical `dfile` filenames in compiled `.pyc` tracebacks.
 - **Splash Screen Dismissal Guard**: Intercepts `EventLoopBase.remove_android_splash()` to prevent crashes during splash window handoff.
 
-### 12. Declarative Kivy & Pygame Manifest Overrides, Pure-Python SDL2 Pygame Shim & Python 3.10+ Runtime Fixes (v1.15.2+)
+### 12. Declarative Kivy & Pygame Manifest Overrides, Pure-Python SDL2 Pygame Shim & Python 3.10+ Runtime Fixes (v1.15.3+)
 
 Both `pack-kivy` (`KivyAppHelper.pack_app()`) and `pack-pygame` (`PygameAppHelper.pack_app()`) provide unified binary `AndroidManifest.xml` patching on top of a base runtime APK, dependency bundling, pure-Python Pygame compatibility on SDL2/Kivy runtimes, and Python 3.10 runtime shims without external SDK tools:
 
@@ -306,7 +306,8 @@ pureapk pack-pygame ./my_game -o MyGame.apk --runtime-apk ./base_runtime.apk \
   --version-code 4 --permissions VIBRATE,INTERNET --seed-android-shim --release
 ```
 
-- **Binary AXML Runtime Manifest & Activity Patching**: Overrides package name, app label, `versionCode`, `versionName`, `minSdkVersion`, `targetSdkVersion`, `requestLegacyExternalStorage`, and missing `<uses-permission>` entries, and inspects runtime `classes*.dex` to resolve the exact launcher activity (`PythonSDLActivity` vs `PythonActivity`).
+- **Binary AXML Runtime Manifest & Activity Patching**: Overrides package name, app label, `versionCode`, `versionName`, `minSdkVersion`, `targetSdkVersion`, `requestLegacyExternalStorage`, resolved `screenOrientation` (`final_orient`), and missing `<uses-permission>` entries, and inspects runtime `classes*.dex` to resolve the exact launcher activity (`PythonSDLActivity` vs `PythonActivity`).
+- **SDL2 Orientation & Python 3.10 Runtime Guards (`v1.15.3+`)**: Automatically injects `KIVY_ORIENTATION` / `SDL_HINT_ORIENTATION` into `sitecustomize.py` so Android SDL2 matches the locked orientation, backports `re.NOFLAG = 0`, and configures `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` from bundled `certifi`.
 - **Pure-Python SDL2/Kivy Pygame Shim (`pureapk._pygame_shim`)**: Automatically seeds a pure-Python `pygame` compatibility layer into `_applibs/pygame/` (`Surface`, `Rect`, `Color`, `draw`, `transform`, `font`, `image`, `event`, `display`, `mouse`, `key`, `mixer`, `math.Vector2`, `time.Clock`) when packaging Pygame apps onto Kivy/SDL2 runtimes lacking native `pygame`.
 - **Automatic `_applibs` Bundling (`--packages`)**: Packages selected pure-Python libraries into `_applibs` with automated bootstrap path registration and orphan directory protection.
 - **Hardened Android Shims (`--seed-android-shim`)**: Seeds GC-safe PyJNIus `android.runnable`, `android.permissions`, `android.to_jint()`, `android.hide_presplash`, `android.set_system_bars_color(..., nav_color=...)`, plus `PythonJavaClass.__javacontext__ = "app"`, `exceptiongroup` shims, and `sitecustomize` startup guards.

@@ -1,3 +1,12 @@
+python-pureapk (1.15.3-1) unstable; urgency=medium
+
+  * Release version 1.15.3: SDL2 runtime orientation propagation, final_orient AXML fix, and Python 3.10 re.NOFLAG/certifi shims.
+  * Propagated resolved KIVY_ORIENTATION and SDL_HINT_ORIENTATION defaults into generated sitecustomize.py so Android SDL2 respects locked portrait/landscape layouts instead of resetting to FULL_SENSOR.
+  * Fixed _pack_unified() passing raw orientation instead of resolved final_orient into AxmlEncoder.patch_binary_axml() when reading orientation from buildozer.spec.
+  * Added re.NOFLAG = 0 backport and automatic SSL_CERT_FILE/REQUESTS_CA_BUNDLE configuration from bundled certifi inside _KIVY_COMPAT_SHIM_CODE for Python 3.10 Android runtimes.
+
+ -- eminsk <M_N_N@tut.by>  Thu, 03 Dec 2026 20:39:00 -0500
+
 python-pureapk (1.15.2-1) unstable; urgency=medium
 
   * Release version 1.15.2: Hardened PyJNIus/Kivy Android DisplayMetrics scaling, UTF-8 BOM + AST bootstrap injection, logical bytecode paths, DEX activity resolution, and pure-Python SDL2/Kivy pygame shim.

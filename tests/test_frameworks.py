@@ -972,3 +972,35 @@ def test_patch_binary_axml_preserves_existing_queries_during_rename() -> None:
     assert 'android:name="org.old.rt.player"' in xml_out
 
 
+def test_pack_kivy_bundles_assets_inside_private_tar_for_native_runtime(tmp_path: Path) -> None:
+    import tarfile
+    from pureapk.dex import DexBuilder
+
+    proj = tmp_path / "kivy_assets_proj"
+    KivyAppHelper.init_project(proj, title="AssetsTest")
+    (proj / "assets" / "sound").mkdir(parents=True)
+    (proj / "assets" / "sprite.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (proj / "assets" / "sound" / "gem.wav").write_bytes(b"RIFFtest")
+    (proj / "build_apk.bat").write_text("@echo off\n", encoding="utf-8")
+
+    rt = tmp_path / "rt"
+    (rt / "lib" / "arm64-v8a").mkdir(parents=True)
+    (rt / "lib" / "arm64-v8a" / "libpython3.10.so").write_bytes(b"\x7fELF")
+    (rt / "classes.dex").write_bytes(DexBuilder.generate_bootstrap_dex())
+
+    out_apk = tmp_path / "assets_test.apk"
+    KivyAppHelper.pack_app(proj, out_apk, runtime_apk=rt)
+
+    with APK(out_apk) as apk:
+        assert "assets/sprite.png" not in apk.filenames  # Not duplicated outside private.tar
+        with tarfile.open(fileobj=io.BytesIO(apk.read("assets/private.tar")), mode="r:*") as tf:
+            names = tf.getnames()
+            assert "assets" in names
+            assert "assets/sound" in names
+            assert "assets/sprite.png" in names
+            assert "assets/sound/gem.wav" in names
+            assert names.index("assets") < names.index("assets/sprite.png")
+            assert names.index("assets/sound") < names.index("assets/sound/gem.wav")
+            assert "build_apk.bat" not in names
+
+

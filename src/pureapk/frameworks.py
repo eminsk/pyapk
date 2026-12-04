@@ -874,7 +874,7 @@ def _pack_framework_project(
                     builder.add_bytes(name, rt_zf.read(name))
                     added_dex_entries.add(name)
 
-        # 4. Custom assets (assets/ -> assets/)
+        # 4. Custom assets (assets/ -> APK assets/ for WebView/skeleton, and into private.tar for native Python apps)
         assets_dir = src / "assets"
         has_custom_private_tar = False
         if assets_dir.is_dir():
@@ -891,7 +891,7 @@ def _pack_framework_project(
                             data = gzip.compress(data)
                         builder.add_bytes(arc_name, data, compress=False)
                         private_tar_bytes = data
-                    else:
+                    elif is_webview or not has_native_so or arc_name in ("assets/private.mp3", "assets/channel.txt"):
                         builder.add_file(af_full, arc_name)
 
         if is_webview:
@@ -899,15 +899,14 @@ def _pack_framework_project(
             if index_html.exists() and not (assets_dir / "index.html").exists():
                 builder.add_file(index_html, "assets/index.html")
 
-        # 5. Bundle Python codebase into assets/private.tar (p4a standard requires gzip-compressed tar)
+        # 5. Bundle Python codebase (and app assets/ for non-WebView Python apps) into assets/private.tar
         if not has_custom_private_tar:
             tar_buf = io.BytesIO()
             has_files = False
             target_py_ver = _detect_runtime_python_version(src, runtime_apk=runtime_apk)
-            excluded_top = (
+            excluded_top_list = [
                 "lib",
                 "res",
-                "assets",
                 "META-INF",
                 ".git",
                 ".github",
@@ -927,7 +926,10 @@ def _pack_framework_project(
                 "scripts",
                 "temp",
                 ".user_uploaded",
-            )
+            ]
+            if is_webview:
+                excluded_top_list.append("assets")
+            excluded_top = tuple(excluded_top_list)
             excluded_exts = (
                 ".apk",
                 ".aab",
@@ -945,6 +947,11 @@ def _pack_framework_project(
                 ".whl",
                 ".log",
                 ".coverage",
+                ".bat",
+                ".cmd",
+                ".sh",
+                ".plist",
+                ".spec",
             )
             with tarfile.open(fileobj=tar_buf, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
                 emitted_dirs: set[str] = set()
@@ -1038,6 +1045,8 @@ def _pack_framework_project(
                         if f in ("sitecustomize.py", "sitecustomize.pyc") and has_native_so and not is_webview:
                             continue
                         rel_str = rel_f.as_posix()
+                        if rel_str in ("assets/private.tar", "assets/private.mp3", "assets/channel.txt"):
+                            continue
                         file_bytes = full_f.read_bytes()
                         modified_main = False
                         if rel_str == "main.py" and has_native_so and not is_webview:

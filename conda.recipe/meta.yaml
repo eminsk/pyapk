@@ -1,0 +1,49 @@
+{% set version = environ.get("PKG_VERSION") %}
+{% if not version %}
+{% set version = "0.0.0" %}
+{% endif %}
+
+package:
+  name: pureapk
+  version: {{ version }}
+
+source:
+  path: ..
+
+build:
+  number: 0
+  noarch: python
+  entry_points:
+    - pureapk = pureapk.cli:main
+    - pyapk = pureapk.cli:main
+  script: {{ PYTHON }} -m pip install . -vv --no-deps --no-build-isolation
+
+requirements:
+  host:
+    - python
+    - pip
+    - hatchling
+  run:
+    - python >=3.8
+
+test:
+  imports:
+    - pureapk
+    - pyapk
+  commands:
+    - pureapk --help
+    - pyapk --help
+    - pureapk --version
+    - python -c "import pureapk, pyapk; assert pureapk.__version__ == '{{ version }}'"
+
+about:
+  home: https://github.com/eminsk/pyapk
+  dev_url: https://github.com/eminsk/pyapk
+  doc_url: https://github.com/eminsk/pyapk#readme
+  license: MIT
+  license_file: LICENSE
+  summary: High-performance pure Python APK inspection, multi-store packager, and framework toolchain with zero dependencies.
+
+extra:
+  recipe-maintainers:
+    - eminsk

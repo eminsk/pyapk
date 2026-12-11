@@ -57,7 +57,12 @@ jobs:
             echo "Running via setup-python environment"
             python -m pip install --upgrade pip pytest pytest-cov hatchling || true
             python -m pip install -e . || pip install -e .
-            python -m pytest -v --cov=pureapk
+            if [ "${{ matrix.os }}" == "windows-latest" ] && [ "${{ matrix.python-version }}" == "pypy3.8" ]; then
+              echo "Running Windows PyPy 3.8 without coverage: the legacy coverage runtime can segfault during collection."
+              python -m pytest -v
+            else
+              python -m pytest -v --cov=pureapk
+            fi
           else
             echo "Running via fallback Python / uv standalone environment"
             if ! command -v uv &> /dev/null; then
@@ -65,9 +70,17 @@ jobs:
               export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
             fi
             if command -v uv &> /dev/null; then
-              uv run --python ${{ matrix.python-version }} --with pytest --with pytest-cov pytest -v --cov=pureapk
+              if [ "${{ matrix.os }}" == "windows-latest" ] && [ "${{ matrix.python-version }}" == "pypy3.8" ]; then
+                uv run --python ${{ matrix.python-version }} --with pytest pytest -v
+              else
+                uv run --python ${{ matrix.python-version }} --with pytest --with pytest-cov pytest -v --cov=pureapk
+              fi
             else
-              python -m pytest -v --cov=pureapk
+              if [ "${{ matrix.os }}" == "windows-latest" ] && [ "${{ matrix.python-version }}" == "pypy3.8" ]; then
+                python -m pytest -v
+              else
+                python -m pytest -v --cov=pureapk
+              fi
             fi
           fi
 

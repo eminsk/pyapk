@@ -50,6 +50,8 @@ jobs:
           version="$(python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
           export PKG_VERSION="$version"
           echo "Building Conda package version ${PKG_VERSION}"
+          sed -i -E "s/^(  version: ).*$/\1${PKG_VERSION}/" conda.recipe/meta.yaml
+          sed -i -E "s/(pureapk.__version__ == ')[^']+(')/\1${PKG_VERSION}\2/" conda.recipe/meta.yaml
           conda-build conda.recipe \
             --output-folder conda-dist \
             --no-anaconda-upload

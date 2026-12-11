@@ -1,11 +1,6 @@
-{% set version = environ.get("PKG_VERSION") %}
-{% if not version %}
-{% set version = "0.0.0" %}
-{% endif %}
-
 package:
   name: pureapk
-  version: {{ version }}
+  version: 1.16.0
 
 source:
   path: ..
@@ -34,7 +29,7 @@ test:
     - pureapk --help
     - pyapk --help
     - pureapk --version
-    - python -c "import pureapk, pyapk; assert pureapk.__version__ == '{{ version }}'"
+    - python -c "import pureapk, pyapk; assert pureapk.__version__ == '1.16.0'"
 
 about:
   home: https://github.com/eminsk/pyapk

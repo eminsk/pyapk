@@ -45,6 +45,11 @@ jobs:
       - name: Build Conda package
         shell: bash -el {0}
         run: |
+          # conda-build evaluates Jinja metadata in its own process. Export the
+          # version in this same shell so the recipe cannot fall back to 0.0.0.
+          version="$(python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
+          export PKG_VERSION="$version"
+          echo "Building Conda package version ${PKG_VERSION}"
           conda-build conda.recipe \
             --output-folder conda-dist \
             --no-anaconda-upload

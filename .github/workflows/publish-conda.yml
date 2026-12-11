@@ -73,7 +73,6 @@ jobs:
             exit 1
           fi
           anaconda upload \
-            -t "$ANACONDA_API_TOKEN" \
             --user m_n_nik \
             --label main \
             "${packages[@]}"
